@@ -92,3 +92,47 @@ def test_fact_designer_repeats():
     )
     assert actual.shape == (2 * 18 + 2, 3)
     assert actual.iloc[-1].tolist() == [60, 320, 0.95]
+
+
+def test_plot_design_cube():
+    import matplotlib
+
+    matplotlib.use("Agg")
+    from matplotlib import pyplot as plt
+
+    factors = {"a": [0, 10], "b": [1, 2], "c": [5, 7]}
+    runs = doenut.design.fractional_factorial(
+        factors, resolution=3, centre_points=2, randomise=False
+    )
+    ax = doenut.plot.plot_design_cube(runs, factors, title="test")
+    assert ax.get_title() == "test"
+    coded = doenut.design.fractional_factorial(
+        factors, resolution=3, randomise=False, coded=True
+    )
+    doenut.plot.plot_design_cube(coded, factors, coded=True)
+    with pytest.raises(ValueError):
+        doenut.plot.plot_design_cube(runs, {"a": [0, 1], "b": [0, 1]})
+    plt.close("all")
+
+
+def test_plot_design_square_and_ccd_cube():
+    import matplotlib
+
+    matplotlib.use("Agg")
+    from matplotlib import pyplot as plt
+
+    two = {"a": [0, 10], "b": [1, 2]}
+    runs = doenut.design.central_composite(two, centre_points=3, randomise=False)
+    ax = doenut.plot.plot_design_square(runs, two, title="ccd")
+    assert ax.get_title() == "ccd"
+    # axial runs fall outside the square, so the limits widen
+    assert ax.get_xlim()[1] > 1.41
+    with pytest.raises(ValueError):
+        doenut.plot.plot_design_square(runs, {"a": [0, 1]})
+    three = {"a": [0, 10], "b": [1, 2], "c": [5, 7]}
+    doenut.plot.plot_design_cube(
+        doenut.design.box_behnken(three, centre_points=1, randomise=False),
+        three,
+        show_unused_corners=False,
+    )
+    plt.close("all")

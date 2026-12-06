@@ -7,3 +7,4 @@ dist/
 .idea
 .coverage
 docs/_build
+docs/figures/output/

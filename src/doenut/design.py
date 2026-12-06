@@ -36,7 +36,17 @@ from __future__ import annotations
 
 import itertools
 import logging
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import (
+    Any,
+    Dict,
+    Iterable,
+    List,
+    Mapping,
+    Optional,
+    Sequence,
+    Tuple,
+    Union,
+)
 
 import numpy as np
 import pandas as pd
@@ -246,16 +256,25 @@ def _mask_to_word(mask: int) -> str:
 def _parse_generators(
     generators: Sequence[str], n_factors: int
 ) -> List[int]:
-    """Turn generator strings into bitmasks over the base factors.
+    """Turn generator strings into bitmasks over the base factors."""
+    return [mask for mask, _ in _parse_signed_generators(generators, n_factors)]
 
-    Accepts either ``"D=ABC"`` or just ``"ABC"``; the generated factors
-    are always the last ``len(generators)`` factors, in order.
+
+def _parse_signed_generators(
+    generators: Sequence[str], n_factors: int
+) -> List[Tuple[int, int]]:
+    """Turn generator strings into (bitmask, sign) pairs.
+
+    Accepts ``"D=ABC"``, ``"D=-ABC"``, ``"ABC"`` or ``"-ABC"``; the generated
+    factors are always the last ``len(generators)`` factors, in order. A
+    minus sign picks the other fraction: the runs where the generated factor
+    is the negative of the product.
     """
     p = len(generators)
     n_base = n_factors - p
     if n_base < 1:
         raise ValueError("Need at least one base factor")
-    masks = []
+    result = []
     for i, generator in enumerate(generators):
         target = factor_letter(n_base + i)
         text = generator.replace(" ", "").upper()
@@ -267,6 +286,10 @@ def _parse_generators(
                     f"the generated factors are the last {p}, in order"
                 )
             text = right
+        sign = 1
+        if text and text[0] in "+-":
+            sign = -1 if text[0] == "-" else 1
+            text = text[1:]
         mask = _word_to_mask(text)
         if mask == 0:
             raise ValueError(f"Generator {generator!r} is empty")
@@ -275,8 +298,8 @@ def _parse_generators(
                 f"Generator {generator!r} may only use the base factors "
                 f"{_mask_to_word((1 << n_base) - 1)}"
             )
-        masks.append(mask)
-    return masks
+        result.append((mask, sign))
+    return result
 
 
 def defining_relation(generators: Sequence[str], n_factors: int) -> List[str]:
@@ -285,7 +308,8 @@ def defining_relation(generators: Sequence[str], n_factors: int) -> List[str]:
     Parameters
     ----------
     generators : Sequence[str]
-        The design generators, e.g. ``["D=ABC"]`` or ``["ABC"]``.
+        The design generators, e.g. ``["D=ABC"]``, ``["ABC"]`` or
+        ``["D=-ABC"]``.
     n_factors : int
         Total number of factors, including the generated ones.
 
@@ -293,11 +317,25 @@ def defining_relation(generators: Sequence[str], n_factors: int) -> List[str]:
     -------
     List[str]
         The words of the defining relation (excluding ``I``), shortest first.
-        For example ``["ABCD"]`` for a 2^(4-1) design with D=ABC.
+        For example ``["ABCD"]`` for a 2^(4-1) design with D=ABC, or
+        ``["-ABCD"]`` for D=-ABC.
     """
-    masks = _parse_generators(generators, n_factors)
-    words = _defining_words(masks, n_factors - len(masks))
-    return [_mask_to_word(w) for w in sorted(words, key=lambda w: (bin(w).count("1"), w))]
+    signed = _parse_signed_generators(generators, n_factors)
+    n_base = n_factors - len(signed)
+    basic = [
+        (mask | (1 << (n_base + i)), sign)
+        for i, (mask, sign) in enumerate(signed)
+    ]
+    words = []
+    for r in range(1, len(basic) + 1):
+        for subset in itertools.combinations(basic, r):
+            word, sign = 0, 1
+            for w, s in subset:
+                word ^= w
+                sign *= s
+            words.append((word, sign))
+    words.sort(key=lambda ws: (bin(ws[0]).count("1"), ws[0]))
+    return [("-" if sign < 0 else "") + _mask_to_word(w) for w, sign in words]
 
 
 def _defining_words(masks: Sequence[int], n_base: int) -> List[int]:
@@ -334,7 +372,7 @@ def design_resolution(generators: Sequence[str], n_factors: int) -> Optional[int
     """
     if not generators:
         return None
-    return min(len(w) for w in defining_relation(generators, n_factors))
+    return min(len(w.lstrip("-")) for w in defining_relation(generators, n_factors))
 
 
 def _min_word_length(masks: Sequence[int], n_base: int) -> int:
@@ -533,7 +571,8 @@ def fractional_factorial(
         reaches it, the full factorial is returned.
     generators : Sequence[str], optional
         Generators such as ``["D=AB", "E=AC"]`` (or just ``["AB", "AC"]``),
-        defining the last factors in terms of the first ones.
+        defining the last factors in terms of the first ones. Use a minus
+        sign, e.g. ``"D=-AB"``, for the other fraction.
     centre_points : int, optional
         How many centre points to add, by default 0.
     replicates : int, optional
@@ -566,20 +605,25 @@ def fractional_factorial(
                 f"Using generators {', '.join(generators)} "
                 f"(resolution {design_resolution(generators, n_factors)})"
             )
-    masks = _parse_generators(generators, n_factors) if generators else []
-    n_base = n_factors - len(masks)
+    coded_matrix = _fractional_matrix(n_factors, generators)
+    return _finish_design(
+        coded_matrix, factors, centre_points, replicates, randomise, seed, coded
+    )
+
+
+def _fractional_matrix(n_factors: int, generators: Sequence[str]) -> np.ndarray:
+    """Coded 2^(k-p) design in standard order (full factorial if no generators)."""
+    signed = _parse_signed_generators(generators, n_factors) if generators else []
+    n_base = n_factors - len(signed)
     base = _two_level_matrix(n_base)
     columns = [base]
-    for mask in masks:
-        product = np.ones(len(base))
+    for mask, sign in signed:
+        product = np.full(len(base), float(sign))
         for i in range(n_base):
             if mask >> i & 1:
                 product = product * base[:, i]
         columns.append(product[:, None])
-    coded_matrix = np.hstack(columns)
-    return _finish_design(
-        coded_matrix, factors, centre_points, replicates, randomise, seed, coded
-    )
+    return np.hstack(columns)
 
 
 def general_full_factorial(
@@ -621,3 +665,226 @@ def general_full_factorial(
         rng = np.random.default_rng(seed)
         design = design.iloc[rng.permutation(len(design))]
     return design
+
+
+# ---------------------------------------------------------------------------
+# Response surface designs
+# ---------------------------------------------------------------------------
+
+#: The three kinds of central composite design.
+CCD_KINDS = ("circumscribed", "inscribed", "faced")
+
+
+def central_composite_alpha(
+    n_factors: int,
+    alpha: Union[str, float] = "rotatable",
+    resolution: Optional[int] = None,
+    centre_points: int = 0,
+) -> float:
+    """Work out the axial distance (alpha) of a central composite design.
+
+    Parameters
+    ----------
+    n_factors : int
+        Number of factors.
+    alpha : "rotatable", "orthogonal" or float, optional
+        ``"rotatable"`` (the default) gives alpha = F^(1/4), where F is the
+        number of factorial runs, so the prediction variance depends only on
+        the distance from the centre. ``"orthogonal"`` makes the quadratic
+        terms uncorrelated with each other, and depends on the number of
+        centre points. A number is used as it is.
+    resolution : int, optional
+        Resolution of the factorial part, if it is a fraction.
+    centre_points : int, optional
+        Number of centre points (only used for ``"orthogonal"``).
+
+    Returns
+    -------
+    float
+        The axial distance in coded units.
+    """
+    if not isinstance(alpha, str):
+        if alpha <= 0:
+            raise ValueError("alpha must be positive")
+        return float(alpha)
+    generators = (
+        fractional_factorial_generators(n_factors, resolution)
+        if resolution is not None
+        else []
+    )
+    n_factorial = 2 ** (n_factors - len(generators))
+    if alpha == "rotatable":
+        return n_factorial**0.25
+    if alpha == "orthogonal":
+        n_total = n_factorial + 2 * n_factors + centre_points
+        q = (np.sqrt(n_total) - np.sqrt(n_factorial)) ** 2
+        return float((q * n_factorial / 4) ** 0.25)
+    raise ValueError('alpha must be "rotatable", "orthogonal" or a number')
+
+
+def central_composite(
+    factors: Factors,
+    kind: str = "circumscribed",
+    alpha: Union[str, float] = "rotatable",
+    centre_points: int = 0,
+    resolution: Optional[int] = None,
+    replicates: int = 1,
+    randomise: bool = True,
+    seed: Optional[int] = None,
+    coded: bool = False,
+) -> pd.DataFrame:
+    """Build a central composite design (CCD) for a quadratic model.
+
+    A CCD is a two-level factorial (the corners), plus two axial or "star"
+    runs per factor (that factor at -alpha and +alpha, the others at their
+    centre), plus centre points. It supports a full quadratic model: main
+    effects, two-factor interactions and squared terms.
+
+    Parameters
+    ----------
+    factors : Mapping[Any, Sequence[float]]
+        Factor names mapped to ``[low, high]``. What low and high mean
+        depends on ``kind``.
+    kind : str, optional
+        ``"circumscribed"`` (CCC, the default): the corners are at low and
+        high, and the axial runs go *beyond* them, to +/- alpha. Check that
+        those settings are possible.
+        ``"inscribed"`` (CCI): the axial runs are at low and high, and the
+        corners are pulled in to +/- 1/alpha. Use this when low and high are
+        hard limits.
+        ``"faced"`` (CCF): the axial runs are on the faces of the cube, at
+        low and high, so every factor has only three levels. ``alpha`` is
+        ignored (it is 1).
+    alpha : "rotatable", "orthogonal" or float, optional
+        The axial distance, see :func:`central_composite_alpha`.
+    centre_points : int, optional
+        How many centre points to add, by default 0. Most CCDs use 3 to 6,
+        which give an estimate of pure error.
+    resolution : int, optional
+        Use a fractional factorial of at least this resolution for the
+        corners, instead of the full factorial. Use 5 or more, so the
+        two-factor interactions can still be estimated.
+    replicates : int, optional
+        How many times to run the corner and axial runs, by default 1.
+    randomise : bool, optional
+        Whether to shuffle into a random run order, by default True.
+    seed : int, optional
+        Seed for the random run order.
+    coded : bool, optional
+        Return coded units rather than real values. In coded units, the
+        corners are at +/- 1 (CCC, CCF) or +/- 1/alpha (CCI).
+
+    Returns
+    -------
+    pd.DataFrame
+        One row per run, indexed by standard order: the factorial runs,
+        then the axial runs (-alpha then +alpha for each factor in turn),
+        then the centre points.
+    """
+    _check_factors(factors)
+    n_factors = len(factors)
+    if n_factors < 2:
+        raise ValueError("A central composite design needs at least two factors")
+    if kind not in CCD_KINDS:
+        raise ValueError(f"kind must be one of {', '.join(CCD_KINDS)}")
+    if resolution is not None and resolution < 5:
+        logger.warning(
+            f"A resolution {resolution} factorial part aliases two-factor "
+            "interactions; use 5 or more for a full quadratic model"
+        )
+    generators = (
+        fractional_factorial_generators(n_factors, resolution)
+        if resolution is not None
+        else []
+    )
+    corners = _fractional_matrix(n_factors, generators)
+    if kind == "faced":
+        a = 1.0
+    else:
+        a = central_composite_alpha(n_factors, alpha, resolution, centre_points)
+    axial = np.zeros((2 * n_factors, n_factors))
+    for i in range(n_factors):
+        axial[2 * i, i] = -a
+        axial[2 * i + 1, i] = a
+    if kind == "inscribed":
+        corners = corners / a
+        axial = axial / a
+    matrix = np.vstack([corners, axial])
+    return _finish_design(
+        matrix, factors, centre_points, replicates, randomise, seed, coded
+    )
+
+
+# Box & Behnken (1960): which factors vary together in each block. For 3 to
+# 5 factors every pair of factors forms a block; for 6 and 7 the blocks are
+# the balanced incomplete block designs from the original paper.
+_BOX_BEHNKEN_BLOCKS: Dict[int, List[Tuple[int, ...]]] = {
+    6: [(0, 1, 3), (1, 2, 4), (2, 3, 5), (0, 3, 4), (1, 4, 5), (0, 2, 5)],
+    7: [
+        (3, 4, 5),
+        (0, 5, 6),
+        (1, 4, 6),
+        (0, 1, 3),
+        (2, 3, 6),
+        (0, 2, 4),
+        (1, 2, 5),
+    ],
+}
+
+
+def box_behnken(
+    factors: Factors,
+    centre_points: int = 0,
+    replicates: int = 1,
+    randomise: bool = True,
+    seed: Optional[int] = None,
+    coded: bool = False,
+) -> pd.DataFrame:
+    """Build a Box-Behnken design for a quadratic model.
+
+    Every factor has three levels (low, centre, high), and no run has all
+    factors at an extreme: the runs sit at the middle of the cube's edges
+    (for three factors) rather than at its corners. This is useful when
+    the corners are expensive, unsafe or impossible.
+
+    Supported for 3 to 7 factors, following Box and Behnken (1960).
+
+    Parameters
+    ----------
+    factors : Mapping[Any, Sequence[float]]
+        Factor names mapped to ``[low, high]``.
+    centre_points : int, optional
+        How many centre points to add, by default 0. Box-Behnken designs
+        need centre points to estimate the squared terms well; 3 to 5 is
+        usual.
+    replicates : int, optional
+        How many times to run the non-centre runs, by default 1.
+    randomise : bool, optional
+        Whether to shuffle into a random run order, by default True.
+    seed : int, optional
+        Seed for the random run order.
+    coded : bool, optional
+        Return coded units (-1, 0, +1) rather than real values.
+
+    Returns
+    -------
+    pd.DataFrame
+        One row per run, indexed by standard order.
+    """
+    _check_factors(factors)
+    n_factors = len(factors)
+    if not 3 <= n_factors <= 7:
+        raise ValueError("Box-Behnken designs are available for 3 to 7 factors")
+    blocks = _BOX_BEHNKEN_BLOCKS.get(
+        n_factors, list(itertools.combinations(range(n_factors), 2))
+    )
+    rows = []
+    for block in blocks:
+        square = _two_level_matrix(len(block))
+        part = np.zeros((len(square), n_factors))
+        part[:, list(block)] = square
+        rows.append(part)
+    matrix = np.vstack(rows)
+    return _finish_design(
+        matrix, factors, centre_points, replicates, randomise, seed, coded
+    )
