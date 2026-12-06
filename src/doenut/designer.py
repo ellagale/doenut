@@ -3,16 +3,19 @@
 #              DoENUT Designer
 #
 ############################################################################################################
-from typing import Dict, Any, Iterable, List
+"""
+DoENUT.designer
 
-import doepy.build
+The original DoENUT design functions. These are kept so existing code keeps
+working, and are now built on :mod:`doenut.design`, which has the full set
+of options (coded units, seeds, chosen generators). New code should use
+:mod:`doenut.design` directly.
+"""
+from typing import Dict, Any, Iterable, List, Optional
 
-# !!! TO-DO !!!
-#
-# make this into a nice proper class
-import pandas as pd
 import numpy as np
-import copy
+import pandas as pd
+import doenut.design
 import doenut.utils
 import logging
 
@@ -78,6 +81,9 @@ def get_ranges(data: Dict[Any, Iterable[float]]) -> Dict[Any, List[float]]:
 def full_fact(data: Dict[Any, List[float]]) -> pd.DataFrame:
     """Generate a full factorial model from the supplied parameters
 
+    Every combination of every level is included. See
+    :func:`doenut.design.general_full_factorial`.
+
     Parameters
     ----------
     data : Dict[Any, List[float]]
@@ -89,181 +95,134 @@ def full_fact(data: Dict[Any, List[float]]) -> pd.DataFrame:
         A dataframe of all the generated experiments
 
     """
-    # first validate the inputs are all lists or list like
-    # while we are here, work out how bit this is.
-    row_count = 1
-    for key, value in data.items():
-        try:
-            _ = iter(value)
-        except TypeError as e:
-            print(f"Parameter {key} is not iterable")
-            raise e
-        row_count = row_count * len(value)
-    logger.info(
-        f"Creating full factoral model of shape {row_count}x{len(data.keys())}"
-    )
-    result = np.zeros((row_count, len(data.keys())), dtype="O")
-
-    # Now build up the data column by column
-    # how many row 'blocks' there are to the left of the current column
-    left_data = 1
-    # how many rows are remaining to fill.
-    right_data = row_count
-
-    # Note, there are a lot of int() calls below,
-    # but these should always be valid as we are dividing ints by other ints
-    # that are divisors of it.
-    for column_idx, (column, values) in enumerate(data.items()):
-        logger.debug(f"Generating for column {column}")
-        value_count = len(values)
-        # how many times do we need to write this value in a row?
-        rows_per_value = int(right_data / value_count)
-        for group in range(left_data):
-            # work out where this group begins
-            offset = rows_per_value * value_count * group
-            for idx, value in enumerate(values):
-                start = int(offset + (idx * rows_per_value))
-                end = int(start + rows_per_value)
-                result[start:end, column_idx] = value
-        # re-establish the invariants
-        left_data = int(left_data * value_count)
-        right_data = right_data / value_count
-
-    result = pd.DataFrame(columns=list(data.keys()), dtype=object, data=result)
-    return result
+    _check_is_input_dict(data)
+    return doenut.design.general_full_factorial(data).reset_index(drop=True)
 
 
-def frac_fact(data: Dict[Any, List[float]], resolution: int = None) -> pd.DataFrame:
+def frac_fact(
+    data: Dict[Any, List[float]], resolution: Optional[int] = None
+) -> pd.DataFrame:
     """build a 2-level fractional factorial design
+
+    See :func:`doenut.design.fractional_factorial`.
 
     Parameters
     ----------
     data : Dict[Any, List[float]]
-        dictionary to design from
-    resolution : float, optional
-        what resolution model to build. Default is param_count/2
+        dictionary to design from. Only the min and max of each are used.
+    resolution : int, optional
+        The minimum resolution of the design (3 or more). Default is
+        param_count/2 + 1, and at least 3.
 
     Returns
     -------
     pd.DataFrame
-        A dataframe of all the experiments
+        A dataframe of all the experiments, in standard order.
     """
     _check_is_input_dict(data)
     if resolution is None:
-        resolution = int(len(data.keys()) / 2) + 1
-    if resolution >= len(data.keys()):
+        resolution = max(3, int(len(data.keys()) / 2) + 1)
+    if resolution < 3:
         raise ValueError(
-            "Resolution has to be less than the number of parameters"
+            "Resolution must be at least 3; below that, main effects are "
+            "aliased with each other"
         )
-    if resolution == 1:
-        raise ValueError("Resolution of 1 is meaningless")
-
-    # only want the limits
-    data_ranges = get_ranges(data)
-
-    # TODO:: Now implement the hard bit!
-    return doepy.build.frac_fact_res(data_ranges, resolution)
+    return doenut.design.fractional_factorial(
+        data, resolution=resolution, randomise=False
+    ).reset_index(drop=True)
 
 
-# TODO:: this should be a base class with hte actual experiment overwritten in the sub-class
+def _two_level_designer(
+    levels, res, do_midpoints, shuffle, repeats, num_midpoints
+) -> pd.DataFrame:
+    _check_is_input_dict(levels)
+    return doenut.design.fractional_factorial(
+        levels,
+        resolution=res,
+        centre_points=num_midpoints if do_midpoints else 0,
+        replicates=repeats,
+        randomise=shuffle,
+    ).reset_index(drop=True)
+
+
 def experiment_designer(
     levels, res, do_midpoints=True, shuffle=True, repeats=1, num_midpoints=3
 ):
-    """levels is a dictionary of factor name and levels
-    res is the resolution (for frac fact) - shouldn't be in class
-    do_midpoints whether to add in the mid points
-    shuffle whether to shuffle
-    repeats how many repeats you're doing of the NON-MIDPOINTS
-    num_midpoints, how many midpoints to do
+    """Build a 2-level fractional factorial design with centre points.
+
+    See :func:`doenut.design.fractional_factorial` for more options.
 
     Parameters
     ----------
-    levels :
-
-    res :
-
-    do_midpoints :
-         (Default value = True)
-    shuffle :
-         (Default value = True)
-    repeats :
-         (Default value = 1)
-    num_midpoints :
-         (Default value = 3)
+    levels : Dict[Any, List[float]]
+        dictionary of factor name and levels. Only the min and max are used.
+    res : int
+        the minimum resolution of the fractional factorial (3 or more)
+    do_midpoints : bool
+        whether to add in the mid points (Default value = True)
+    shuffle : bool
+        whether to shuffle into a random run order (Default value = True)
+    repeats : int
+        how many times to run the NON-MIDPOINT experiments (Default value = 1)
+    num_midpoints : int
+        how many midpoints to do (Default value = 3)
 
     Returns
     -------
-
+    pd.DataFrame
+        The design, one experiment per row.
     """
-
-    # deepcopy as their code overwrites the levels >:(
-    levels_in = copy.deepcopy(levels)
-    design = doepy.frac_fact_res(levels_in, res=res)
-    factor_names = [x for x in levels.keys()]
-    if repeats > 1:
-        for i in range(repeats):
-            design = design.append(midpoints, ignore_index=True)
-    if do_midpoints:
-        midpoints = {}
-        for factor in levels.keys():
-            if len(levels[factor]) > 2:
-                midpoints[factor] = np.median(levels[factor])
-            else:
-                midpoints[factor] = np.mean(levels[factor])
-        # midpoints = pd.DataFrame(midpoints, index=str(len(design)+1))
-        for i in range(num_midpoints):
-            design = design.append(midpoints, ignore_index=True)
-
-        if shuffle:
-            design = design.sample(frac=1)
-
-    return design
+    return _two_level_designer(
+        levels, res, do_midpoints, shuffle, repeats, num_midpoints
+    )
 
 
 def frac_fact_res_designer(
     levels, res, do_midpoints=True, shuffle=True, repeats=1, num_midpoints=3
 ):
-    levels_in = copy.deepcopy(levels)
-    design = doepy.frac_fact_res(levels_in, res=res)
-    factor_names = [x for x in levels.keys()]
-    if do_midpoints:
-        midpoints = {}
-        for factor in levels.keys():
-            if len(levels[factor]) > 2:
-                midpoints[factor] = np.median(levels[factor])
-            else:
-                midpoints[factor] = np.mean(levels[factor])
-        # midpoints = pd.DataFrame(midpoints, index=str(len(design)+1))
-        for i in range(num_midpoints):
-            design = design.append(midpoints, ignore_index=True)
+    """Build a 2-level fractional factorial design with centre points.
 
-        if shuffle:
-            design = design.sample(frac=1)
-
-    return design
+    The same as :func:`experiment_designer`.
+    """
+    return _two_level_designer(
+        levels, res, do_midpoints, shuffle, repeats, num_midpoints
+    )
 
 
 def fact_designer(
     levels, do_midpoints=True, shuffle=True, repeats=1, num_midpoints=3
 ):
-    levels_in = copy.deepcopy(levels)
-    # Build a basic full factorial design.
-    design = full_fact(levels_in)
-    if do_midpoints:
-        midpoints = {}
-        for factor in levels.keys():
-            if len(levels[factor]) > 2:
-                midpoints[factor] = np.repeat(
-                    np.median(levels[factor]), num_midpoints
-                )
-            else:
-                midpoints[factor] = np.repeat(
-                    np.mean(levels[factor]), num_midpoints
-                )
-        midpoint_df = pd.DataFrame.from_dict(midpoints)
-        design = pd.concat([design, midpoint_df], ignore_index=True)
+    """Build a full factorial over all the given levels, with centre points.
 
-        if shuffle:
-            design = design.sample(frac=1)
+    Parameters
+    ----------
+    levels : Dict[Any, List[float]]
+        dictionary of factor name and all the levels to use
+    do_midpoints : bool
+        whether to add in the mid points (Default value = True). The mid
+        point is the median of the levels.
+    shuffle : bool
+        whether to shuffle into a random run order (Default value = True)
+    repeats : int
+        how many times to run the NON-MIDPOINT experiments (Default value = 1)
+    num_midpoints : int
+        how many midpoints to do (Default value = 3)
 
-    return design
+    Returns
+    -------
+    pd.DataFrame
+        The design, one experiment per row.
+    """
+    _check_is_input_dict(levels)
+    design = doenut.design.general_full_factorial(levels, replicates=repeats)
+    if do_midpoints and num_midpoints > 0:
+        midpoints = pd.DataFrame(
+            {
+                factor: [np.median(list(values))] * num_midpoints
+                for factor, values in levels.items()
+            }
+        )
+        design = pd.concat([design, midpoints], ignore_index=True)
+    if shuffle:
+        design = design.sample(frac=1)
+    return design.reset_index(drop=True)
