@@ -28,6 +28,7 @@ from importlib.metadata import version
 
 __version__ = version("doenut")
 
+from . import design
 from . import designer
 from . import plot
 from . import models
