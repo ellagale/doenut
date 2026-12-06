@@ -550,3 +550,13 @@ def test_alias_matrix_real_units_and_names():
     assert a.loc["pH", "Temperature × Time"] == 1
     with pytest.raises(ValueError):
         design.alias_matrix(runs, FACTORS, labels="emoji")
+
+
+@pytest.mark.parametrize("k, resolution", [(19, 4), (23, 4), (30, 3), (13, 5)])
+def test_generator_search_large_designs(k, resolution):
+    import time
+
+    start = time.time()
+    gens = design.fractional_factorial_generators(k, resolution)
+    assert design.design_resolution(gens, k) >= resolution
+    assert time.time() - start < 20

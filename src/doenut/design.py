@@ -109,7 +109,7 @@ _STANDARD_DESIGNS: Dict[int, List[Tuple[int, int, Tuple[str, ...]]]] = {
 }
 
 # How many candidate generator sets to try before giving up on a search.
-_SEARCH_BUDGET = 200_000
+_SEARCH_BUDGET = 20_000
 
 
 # ---------------------------------------------------------------------------
@@ -379,11 +379,25 @@ def _min_word_length(masks: Sequence[int], n_base: int) -> int:
     return min(bin(w).count("1") for w in _defining_words(masks, n_base))
 
 
-def _search_generators(n_factors: int, p: int, resolution: int) -> Optional[List[int]]:
-    """Look for p generators giving at least the requested resolution.
+def _popcount(x: np.ndarray) -> np.ndarray:
+    """Number of set bits in each element of an integer array."""
+    x = x.astype(np.uint64)
+    count = np.zeros(x.shape, dtype=np.int64)
+    while x.any():
+        count += (x & np.uint64(1)).astype(np.int64)
+        x = x >> np.uint64(1)
+    return count
 
-    A depth-first search over words of the base factors, longest words
-    first. This does not guarantee minimum aberration, only resolution.
+
+def _search_generators(n_factors: int, p: int, resolution: int) -> Optional[List[int]]:
+    """Find p generators giving at least the requested resolution.
+
+    Resolution III and IV have direct constructions: any distinct words of
+    two or more base factors give resolution III, and any distinct words of
+    an odd number (three or more) of base factors give resolution IV. Higher
+    resolutions use a depth-first search over words of the base factors,
+    longest first, keeping the defining relation as it grows. None of this
+    guarantees minimum aberration, only the resolution.
     """
     n_base = n_factors - p
     # A generator word must have at least resolution - 1 base factors, so
@@ -392,25 +406,34 @@ def _search_generators(n_factors: int, p: int, resolution: int) -> Optional[List
     candidates = [
         sum(1 << i for i in combo)
         for size in range(n_base, min_size - 1, -1)
+        if resolution != 4 or size % 2 == 1
         for combo in itertools.combinations(range(n_base), size)
     ]
+    if resolution <= 4:
+        return candidates[:p] if len(candidates) >= p else None
     budget = [_SEARCH_BUDGET]
 
-    def extend(chosen: List[int], start: int) -> Optional[List[int]]:
+    def extend(chosen: List[int], words: np.ndarray, start: int) -> Optional[List[int]]:
         if len(chosen) == p:
             return chosen
+        new_bit = 1 << (n_base + len(chosen))
         for idx in range(start, len(candidates)):
             budget[0] -= 1
             if budget[0] < 0:
                 return None
-            trial = chosen + [candidates[idx]]
-            if _min_word_length(trial, n_base) >= resolution:
-                found = extend(trial, idx + 1)
+            word = candidates[idx] | new_bit
+            new_words = np.concatenate([[word], words ^ word]).astype(np.int64)
+            if _popcount(new_words).min() >= resolution:
+                found = extend(
+                    chosen + [candidates[idx]],
+                    np.concatenate([words, new_words]),
+                    idx + 1,
+                )
                 if found is not None:
                     return found
         return None
 
-    return extend([], 0)
+    return extend([], np.zeros(0, dtype=np.int64), 0)
 
 
 def fractional_factorial_generators(n_factors: int, resolution: int) -> List[str]:
