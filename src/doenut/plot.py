@@ -409,3 +409,242 @@ def plot_training(R2_over_opt, Q2_over_opt, n_terms_over_opt):
     plt.xlabel("Number of terms")
     plt.ylabel("Correlation coefficient")
     return ax
+
+
+def plot_design_cube(
+    design,
+    factors,
+    ax=None,
+    title=None,
+    label_runs=True,
+    colour="tab:blue",
+    coded=False,
+    show_unused_corners=True,
+):
+    """Draw a three-factor design as points on a cube.
+
+    The cube's eight corners are every combination of low and high for the
+    three factors. Runs in the design are drawn as filled points; corners
+    the design leaves out (as in a fractional factorial) are drawn hollow.
+    Centre points are drawn as an orange square in the middle, with how
+    many there are. Axial runs (one factor away from its centre, as in a
+    central composite design) are purple, joined to the centre by dashed
+    lines. Replicated runs show all their run numbers.
+
+    Parameters
+    ----------
+    design : pd.DataFrame
+        The design, e.g. from
+        :func:`doenut.design.full_factorial`.
+    factors : dict
+        The three factors as ``{name: [low, high]}``, the same dictionary
+        used to make the design. Their order sets the x, y and z axes.
+    ax : matplotlib 3D axes, optional
+        Axes to draw on. If not given, a new figure is made.
+    title : str, optional
+        Title for the plot.
+    label_runs : bool, optional
+        Whether to label each run with its standard order number, by
+        default True.
+    colour : str, optional
+        Colour of the design points.
+    coded : bool, optional
+        Set to True if the design is in coded units (-1, 0, +1).
+    show_unused_corners : bool, optional
+        Whether to draw the corners the design leaves out as hollow points,
+        by default True.
+
+    Returns
+    -------
+    matplotlib 3D axes
+        The axes the cube was drawn on.
+    """
+    import itertools
+    import doenut.design
+
+    if len(factors) != 3:
+        raise ValueError("A cube plot needs exactly three factors")
+    names = list(factors.keys())
+    ranges = doenut.design.factor_ranges(factors)
+    if coded:
+        coded_design = design[names].astype(float)
+    else:
+        coded_design = doenut.design.real_to_coded(design[names], factors)
+
+    if ax is None:
+        fig = plt.figure(figsize=(5, 5))
+        ax = fig.add_subplot(projection="3d")
+
+    # cube edges
+    for a, b in itertools.combinations(
+        itertools.product([-1, 1], repeat=3), 2
+    ):
+        if sum(x != y for x, y in zip(a, b)) == 1:
+            ax.plot(*zip(a, b), color="0.6", linewidth=1, zorder=1)
+
+    corners = np.array(list(itertools.product([-1, 1], repeat=3)), dtype=float)
+    rounded = np.round(coded_design.to_numpy(), 9)
+    runs = {}
+    for idx, row in zip(coded_design.index, rounded):
+        runs.setdefault(tuple(row), []).append(idx)
+
+    # axial ("star") runs: dashed line from the centre
+    for point in runs:
+        if sum(v != 0 for v in point) == 1:
+            ax.plot(*zip((0, 0, 0), point), color="0.5", linestyle="--",
+                    linewidth=1, zorder=1)
+
+    used = [tuple(c) in runs for c in corners]
+    unused = corners[[not u for u in used]]
+    if len(unused) and show_unused_corners:
+        ax.scatter(
+            *unused.T, s=60, facecolors="white", edgecolors="0.5",
+            depthshade=False, zorder=2,
+        )
+    for point, idxs in runs.items():
+        is_centre = all(v == 0 for v in point)
+        is_axial = sum(v != 0 for v in point) == 1
+        ax.scatter(
+            *[[v] for v in point],
+            s=110 if is_centre else 90,
+            marker="s" if is_centre else "o",
+            color="tab:orange" if is_centre else (
+                "tab:purple" if is_axial else colour),
+            edgecolors="black", depthshade=False, zorder=3,
+        )
+        if label_runs:
+            if is_centre:
+                # below the centre point, clear of the corner labels
+                ax.text(
+                    0, 0, -0.15, f"centre ×{len(idxs)}", fontsize=9,
+                    ha="center", va="top", zorder=4,
+                )
+            else:
+                # just above the point
+                text = ",".join(str(i) for i in sorted(idxs))
+                ax.text(
+                    point[0], point[1], point[2] + 0.13, text, fontsize=9,
+                    ha="center", va="bottom", zorder=4,
+                )
+
+    ticks = [-1, 0, 1]
+    for name, setter, label_setter in zip(
+        names,
+        (ax.set_xticks, ax.set_yticks, ax.set_zticks),
+        (ax.set_xticklabels, ax.set_yticklabels, ax.set_zticklabels),
+    ):
+        low, high = ranges[name]
+        setter(ticks)
+        label_setter([f"{v:g}" for v in (low, (low + high) / 2, high)])
+    ax.set_xlabel(names[0])
+    ax.set_ylabel(names[1])
+    ax.set_zlabel(names[2])
+    lim = max(1.3, float(np.abs(rounded).max()) + 0.3)
+    ax.set_xlim(-lim, lim)
+    ax.set_ylim(-lim, lim)
+    ax.set_zlim(-lim, lim)
+    ax.set_box_aspect(None, zoom=0.85)
+    if title:
+        ax.set_title(title)
+    return ax
+
+
+def plot_design_square(
+    design,
+    factors,
+    ax=None,
+    title=None,
+    label_runs=True,
+    colour="tab:blue",
+    coded=False,
+):
+    """Draw a two-factor design as points on a square.
+
+    The square marks the low and high of each factor. Runs outside it (such
+    as the axial runs of a circumscribed central composite design) are
+    drawn where they fall, in purple, joined to the centre by dashed lines.
+    Centre points are an orange square with how many there are.
+
+    Parameters
+    ----------
+    design : pd.DataFrame
+        The design, e.g. from :func:`doenut.design.central_composite`.
+    factors : dict
+        The two factors as ``{name: [low, high]}``. Their order sets the x
+        and y axes.
+    ax : matplotlib axes, optional
+        Axes to draw on. If not given, a new figure is made.
+    title : str, optional
+        Title for the plot.
+    label_runs : bool, optional
+        Whether to label each run with its standard order number.
+    colour : str, optional
+        Colour of the design points.
+    coded : bool, optional
+        Set to True if the design is in coded units.
+
+    Returns
+    -------
+    matplotlib axes
+        The axes the square was drawn on.
+    """
+    import doenut.design
+
+    if len(factors) != 2:
+        raise ValueError("A square plot needs exactly two factors")
+    names = list(factors.keys())
+    ranges = doenut.design.factor_ranges(factors)
+    if coded:
+        coded_design = design[names].astype(float)
+    else:
+        coded_design = doenut.design.real_to_coded(design[names], factors)
+    if ax is None:
+        _, ax = plt.subplots(figsize=(4.5, 4.5))
+
+    ax.plot([-1, 1, 1, -1, -1], [-1, -1, 1, 1, -1], color="0.6", zorder=1)
+    runs = {}
+    rounded = np.round(coded_design.to_numpy(), 9)
+    for idx, row in zip(coded_design.index, rounded):
+        runs.setdefault(tuple(row), []).append(idx)
+    lim = max(1.3, float(np.abs(rounded).max()) + 0.3)
+    for point in runs:
+        if sum(v != 0 for v in point) == 1:
+            ax.plot(*zip((0, 0), point), color="0.5", linestyle="--",
+                    linewidth=1, zorder=1)
+    for point, idxs in runs.items():
+        is_centre = all(v == 0 for v in point)
+        is_axial = sum(v != 0 for v in point) == 1
+        ax.scatter(
+            *point, s=110 if is_centre else 90,
+            marker="s" if is_centre else "o",
+            color="tab:orange" if is_centre else (
+                "tab:purple" if is_axial else colour),
+            edgecolors="black", zorder=3,
+        )
+        if label_runs:
+            if is_centre:
+                text = f"centre ×{len(idxs)}"
+                ax.annotate(text, point, xytext=(0, -14),
+                            textcoords="offset points", ha="center",
+                            va="top", fontsize=9)
+            else:
+                text = ",".join(str(i) for i in sorted(idxs))
+                ax.annotate(text, point, xytext=(0, 9),
+                            textcoords="offset points", ha="center",
+                            va="bottom", fontsize=9)
+    ticks = [-1, 0, 1]
+    for name, setter, label_setter in zip(
+        names, (ax.set_xticks, ax.set_yticks),
+        (ax.set_xticklabels, ax.set_yticklabels),
+    ):
+        low, high = ranges[name]
+        setter(ticks)
+        label_setter([f"{v:g}" for v in (low, (low + high) / 2, high)])
+    ax.set_xlabel(names[0])
+    ax.set_ylabel(names[1])
+    ax.set_xlim(-lim, lim)
+    ax.set_ylim(-lim, lim)
+    ax.set_aspect("equal")
+    if title:
+        ax.set_title(title)
+    return ax

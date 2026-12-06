@@ -253,3 +253,173 @@ def test_general_full_factorial():
         itertools.product(*factors.values())
     )
     assert len(design.general_full_factorial(factors, replicates=2)) == 36
+
+
+def test_negative_generator_gives_other_half():
+    plus = design.fractional_factorial(
+        _factors(3), generators=["C=AB"], randomise=False, coded=True
+    )
+    minus = design.fractional_factorial(
+        _factors(3), generators=["C=-AB"], randomise=False, coded=True
+    )
+    m = minus.to_numpy()
+    np.testing.assert_array_equal(m[:, 2], -m[:, 0] * m[:, 1])
+    together = pd.concat([plus, minus]).to_numpy()
+    full = design.full_factorial(_factors(3), randomise=False, coded=True)
+    assert set(map(tuple, together)) == set(map(tuple, full.to_numpy()))
+    assert design.defining_relation(["C=-AB"], 3) == ["-ABC"]
+    assert design.defining_relation(["D=-AB", "E=AC"], 5) == [
+        "-ABD", "ACE", "-BCDE"
+    ]
+    assert design.design_resolution(["C=-AB"], 3) == 3
+
+
+# --- response surface designs ------------------------------------------------
+
+
+def _quadratic_model_matrix(coded: pd.DataFrame) -> np.ndarray:
+    x = coded.to_numpy()
+    k = x.shape[1]
+    cols = [np.ones(len(x))]
+    cols += [x[:, i] for i in range(k)]
+    cols += [x[:, i] * x[:, j] for i, j in itertools.combinations(range(k), 2)]
+    cols += [x[:, i] ** 2 for i in range(k)]
+    return np.column_stack(cols)
+
+
+def _supports_quadratic(coded: pd.DataFrame) -> bool:
+    m = _quadratic_model_matrix(coded)
+    return np.linalg.matrix_rank(m) == m.shape[1]
+
+
+@pytest.mark.parametrize("k", [2, 3, 4, 5])
+@pytest.mark.parametrize("kind", design.CCD_KINDS)
+def test_central_composite_shape_and_model(k, kind):
+    actual = design.central_composite(
+        _factors(k), kind=kind, centre_points=3, randomise=False, coded=True
+    )
+    assert len(actual) == 2**k + 2 * k + 3
+    assert _supports_quadratic(actual)
+    m = actual.to_numpy()
+    if kind == "faced":
+        assert set(np.unique(m)) == {-1.0, 0.0, 1.0}
+    elif kind == "circumscribed":
+        assert np.isclose(np.abs(m).max(), (2**k) ** 0.25)
+    else:
+        assert np.isclose(np.abs(m).max(), 1.0)
+
+
+def test_central_composite_standard_order():
+    actual = design.central_composite(
+        _factors(2), centre_points=2, randomise=False, coded=True
+    )
+    a = np.sqrt(2)
+    expected = [
+        [-1, -1], [1, -1], [-1, 1], [1, 1],
+        [-a, 0], [a, 0], [0, -a], [0, a],
+        [0, 0], [0, 0],
+    ]
+    np.testing.assert_allclose(actual.to_numpy(), expected)
+
+
+def test_central_composite_real_units():
+    factors = {"Temperature": [20, 80], "Time": [10, 30]}
+    ccc = design.central_composite(factors, randomise=False)
+    a = np.sqrt(2)
+    assert np.isclose(ccc["Temperature"].min(), 50 - 30 * a)
+    cci = design.central_composite(factors, kind="inscribed", randomise=False)
+    assert cci["Temperature"].min() == pytest.approx(20)
+    assert cci["Temperature"].max() == pytest.approx(80)
+    # corners pulled in to 50 +/- 30 / sqrt(2)
+    assert np.isclose(cci["Temperature"].iloc[0], 50 - 30 / a)
+
+
+def test_central_composite_rotatable():
+    # rotatable: prediction variance is the same at the same distance
+    coded = design.central_composite(
+        _factors(3), centre_points=6, randomise=False, coded=True
+    )
+    m = _quadratic_model_matrix(coded)
+    inv = np.linalg.inv(m.T @ m)
+
+    def variance(point):
+        x = pd.DataFrame([point], columns=coded.columns)
+        f = _quadratic_model_matrix(x)[0]
+        return f @ inv @ f
+
+    r = 1.2
+    v1 = variance([r, 0, 0])
+    v2 = variance([0, 0, r])
+    v3 = variance([r / np.sqrt(3)] * 3)
+    v4 = variance([r / np.sqrt(2), -r / np.sqrt(2), 0])
+    assert np.allclose([v1, v2, v3, v4], v1)
+
+
+def test_central_composite_orthogonal_alpha():
+    # orthogonal: the centred squared columns are uncorrelated
+    coded = design.central_composite(
+        _factors(3), alpha="orthogonal", centre_points=4,
+        randomise=False, coded=True,
+    )
+    sq = coded.to_numpy() ** 2
+    sq = sq - sq.mean(axis=0)
+    off_diagonal = (sq.T @ sq)[np.triu_indices(3, 1)]
+    np.testing.assert_allclose(off_diagonal, 0, atol=1e-9)
+
+
+def test_central_composite_alpha_values():
+    assert design.central_composite_alpha(2) == pytest.approx(np.sqrt(2))
+    assert design.central_composite_alpha(3) == pytest.approx(8**0.25)
+    # 2^(5-1) corners: alpha = 16^(1/4)
+    assert design.central_composite_alpha(5, resolution=5) == pytest.approx(2)
+    assert design.central_composite_alpha(3, alpha=1.5) == 1.5
+    with pytest.raises(ValueError):
+        design.central_composite_alpha(3, alpha="nonsense")
+    with pytest.raises(ValueError):
+        design.central_composite_alpha(3, alpha=-1)
+
+
+def test_central_composite_fractional_corners():
+    actual = design.central_composite(
+        _factors(5), resolution=5, centre_points=1, randomise=False, coded=True
+    )
+    assert len(actual) == 16 + 10 + 1
+    assert _supports_quadratic(actual)
+
+
+def test_central_composite_errors():
+    with pytest.raises(ValueError):
+        design.central_composite(_factors(1))
+    with pytest.raises(ValueError):
+        design.central_composite(_factors(3), kind="sideways")
+
+
+@pytest.mark.parametrize(
+    "k, runs", [(3, 12), (4, 24), (5, 40), (6, 48), (7, 56)]
+)
+def test_box_behnken(k, runs):
+    actual = design.box_behnken(
+        _factors(k), centre_points=3, randomise=False, coded=True
+    )
+    assert len(actual) == runs + 3
+    m = actual.to_numpy()
+    assert set(np.unique(m)) == {-1.0, 0.0, 1.0}
+    # no run has every factor at an extreme
+    assert not (np.abs(m) == 1).all(axis=1).any()
+    # balanced: every column sums to zero
+    np.testing.assert_allclose(m.sum(axis=0), 0)
+    assert _supports_quadratic(actual)
+    assert not actual.iloc[:-3].duplicated().any()
+
+
+def test_box_behnken_three_factors_are_cube_edges():
+    actual = design.box_behnken(_factors(3), randomise=False, coded=True)
+    # every run has exactly one factor at its centre
+    assert ((actual == 0).sum(axis=1) == 1).all()
+
+
+def test_box_behnken_errors():
+    with pytest.raises(ValueError):
+        design.box_behnken(_factors(2))
+    with pytest.raises(ValueError):
+        design.box_behnken(_factors(8))
