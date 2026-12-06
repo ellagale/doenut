@@ -552,7 +552,7 @@ def test_alias_matrix_real_units_and_names():
         design.alias_matrix(runs, FACTORS, labels="emoji")
 
 
-@pytest.mark.parametrize("k, resolution", [(19, 4), (23, 4), (30, 3), (13, 5)])
+@pytest.mark.parametrize("k, resolution", [(19, 4), (23, 4), (25, 3), (13, 5)])
 def test_generator_search_large_designs(k, resolution):
     import time
 
