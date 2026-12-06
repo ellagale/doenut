@@ -136,3 +136,17 @@ def test_plot_design_square_and_ccd_cube():
         show_unused_corners=False,
     )
     plt.close("all")
+
+
+def test_plot_alias_matrix():
+    import matplotlib
+
+    matplotlib.use("Agg")
+    from matplotlib import pyplot as plt
+
+    pb = doenut.design.plackett_burman(
+        {f"x{i}": [0, 1] for i in range(6)}, runs=12, randomise=False, coded=True
+    )
+    ax = doenut.plot.plot_alias_matrix(doenut.design.alias_matrix(pb), title="pb")
+    assert ax.get_title() == "pb"
+    plt.close("all")

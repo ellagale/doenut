@@ -648,3 +648,56 @@ def plot_design_square(
     if title:
         ax.set_title(title)
     return ax
+
+
+def plot_alias_matrix(alias, ax=None, title=None, annotate=None):
+    """Draw an alias matrix as a grid of coloured cells.
+
+    Each cell shows how much a main effect (row) is biased by a term left
+    out of the model (column): white is 0 (clear), dark red is +1 and dark
+    blue is -1 (fully aliased), pale colours are partial aliasing.
+
+    Parameters
+    ----------
+    alias : pd.DataFrame
+        From :func:`doenut.design.alias_matrix`.
+    ax : matplotlib axes, optional
+        Axes to draw on. If not given, a new figure is made.
+    title : str, optional
+        Title for the plot.
+    annotate : bool, optional
+        Write the value in each non-zero cell. By default, only when the
+        grid is small enough to read.
+
+    Returns
+    -------
+    matplotlib axes
+        The axes the grid was drawn on.
+    """
+    values = alias.to_numpy(dtype=float)
+    if ax is None:
+        width = max(4.0, 0.45 * values.shape[1] + 1.5)
+        _, ax = plt.subplots(figsize=(width, 0.45 * values.shape[0] + 1.5))
+    image = ax.imshow(values, cmap="RdBu_r", vmin=-1, vmax=1, aspect="equal")
+    ax.set_xticks(range(values.shape[1]))
+    ax.set_xticklabels(alias.columns, rotation=90)
+    ax.set_yticks(range(values.shape[0]))
+    ax.set_yticklabels(alias.index)
+    ax.set_xticks(np.arange(-0.5, values.shape[1]), minor=True)
+    ax.set_yticks(np.arange(-0.5, values.shape[0]), minor=True)
+    ax.grid(which="minor", color="0.85", linewidth=0.5)
+    ax.tick_params(which="minor", length=0)
+    if annotate is None:
+        annotate = values.size <= 200
+    if annotate:
+        for (i, j), v in np.ndenumerate(values):
+            if v != 0:
+                text = f"{v:+.2f}".rstrip("0").rstrip(".")
+                ax.text(j, i, text, ha="center", va="center", fontsize=7,
+                        color="white" if abs(v) > 0.6 else "black")
+    ax.set_xlabel("Terms left out of the model")
+    ax.set_ylabel("Main effect")
+    if title:
+        ax.set_title(title)
+    plt.colorbar(image, ax=ax, fraction=0.03, pad=0.02, label="Aliasing")
+    return ax
