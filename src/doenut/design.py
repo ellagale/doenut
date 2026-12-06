@@ -888,3 +888,361 @@ def box_behnken(
     return _finish_design(
         matrix, factors, centre_points, replicates, randomise, seed, coded
     )
+
+
+# ---------------------------------------------------------------------------
+# Screening designs
+# ---------------------------------------------------------------------------
+#
+# Plackett-Burman designs are built from Hadamard matrices, and definitive
+# screening designs from conference matrices. Both are built here from
+# Paley's constructions (quadratic residues modulo a prime), Sylvester's
+# doubling, and, for conference matrices of order 10, the field GF(9).
+
+
+def _is_prime(n: int) -> bool:
+    if n < 2:
+        return False
+    return all(n % d for d in range(2, int(n**0.5) + 1))
+
+
+def _jacobsthal(q: int) -> np.ndarray:
+    """Jacobsthal matrix for a prime q: Q[i, j] = chi(j - i)."""
+    squares = {(x * x) % q for x in range(1, q)}
+    chi = np.array([0] + [1 if x in squares else -1 for x in range(1, q)])
+    idx = (np.arange(q)[None, :] - np.arange(q)[:, None]) % q
+    return chi[idx].astype(float)
+
+
+def _gf9_jacobsthal() -> np.ndarray:
+    """Jacobsthal matrix over GF(9) = GF(3)[i] with i^2 = -1."""
+    elements = [(a, b) for a in range(3) for b in range(3)]
+
+    def mul(x, y):
+        return ((x[0] * y[0] - x[1] * y[1]) % 3, (x[0] * y[1] + x[1] * y[0]) % 3)
+
+    squares = {mul(x, x) for x in elements if x != (0, 0)}
+
+    def chi(x):
+        if x == (0, 0):
+            return 0
+        return 1 if x in squares else -1
+
+    return np.array(
+        [
+            [chi(((y[0] - x[0]) % 3, (y[1] - x[1]) % 3)) for y in elements]
+            for x in elements
+        ],
+        dtype=float,
+    )
+
+
+def _conference_from_jacobsthal(Q: np.ndarray) -> np.ndarray:
+    q = len(Q)
+    sign = 1.0 if q % 4 == 1 else -1.0  # symmetric or antisymmetric
+    C = np.zeros((q + 1, q + 1))
+    C[0, 1:] = 1
+    C[1:, 0] = sign
+    C[1:, 1:] = Q
+    return C
+
+
+def conference_matrix(m: int) -> Optional[np.ndarray]:
+    """A conference matrix of order m, or None if DoENUT cannot build one.
+
+    A conference matrix C has zeros on its diagonal, +/-1 everywhere else,
+    and C^T C = (m - 1) I. DoENUT builds them for m = q + 1 where q is a
+    prime, or 9.
+    """
+    if m == 2:
+        return np.array([[0.0, 1.0], [-1.0, 0.0]])
+    q = m - 1
+    if _is_prime(q) and q > 2:
+        return _conference_from_jacobsthal(_jacobsthal(q))
+    if q == 9:
+        return _conference_from_jacobsthal(_gf9_jacobsthal())
+    return None
+
+
+def hadamard_matrix(n: int) -> Optional[np.ndarray]:
+    """A Hadamard matrix of order n, or None if DoENUT cannot build one.
+
+    A Hadamard matrix H has entries +/-1 and H^T H = n I. DoENUT builds
+    them by Paley's two constructions and by doubling, which covers every
+    multiple of 4 up to 100 except 52, 92 and 100.
+    """
+    if n == 1:
+        return np.ones((1, 1))
+    if n == 2:
+        return np.array([[1.0, 1.0], [1.0, -1.0]])
+    if n % 4:
+        return None
+    q = n - 1
+    if _is_prime(q) and q % 4 == 3:
+        # Paley I: H = I + C for the antisymmetric conference matrix C
+        return np.eye(n) + _conference_from_jacobsthal(_jacobsthal(q))
+    q = n // 2 - 1
+    if q > 2 and (q % 4 == 1) and (_is_prime(q) or q == 9):
+        # Paley II from a symmetric conference matrix of order n/2
+        C = conference_matrix(n // 2)
+        return np.kron(C, np.array([[1.0, 1.0], [1.0, -1.0]])) + np.kron(
+            np.eye(n // 2), np.array([[1.0, -1.0], [-1.0, -1.0]])
+        )
+    half = hadamard_matrix(n // 2)
+    if half is not None:
+        return np.kron(np.array([[1.0, 1.0], [1.0, -1.0]]), half)
+    return None
+
+
+def plackett_burman_runs(n_factors: int) -> int:
+    """The smallest Plackett-Burman run count for this many factors.
+
+    That is the smallest multiple of 4 above the number of factors that
+    DoENUT can build.
+    """
+    if n_factors < 1:
+        raise ValueError("Need at least one factor")
+    n = 4 * (n_factors // 4 + 1)
+    while hadamard_matrix(n) is None:
+        n += 4
+    return n
+
+
+def plackett_burman(
+    factors: Factors,
+    runs: Optional[int] = None,
+    centre_points: int = 0,
+    replicates: int = 1,
+    randomise: bool = True,
+    seed: Optional[int] = None,
+    coded: bool = False,
+) -> pd.DataFrame:
+    """Build a Plackett-Burman screening design.
+
+    A two-level design for up to N - 1 factors in N runs, where N is a
+    multiple of 4. Every column is balanced and orthogonal to every other,
+    so all main effects are estimated independently. When N is not a power
+    of two (12, 20, 24...), each two-factor interaction is partly aliased
+    with many main effects, rather than fully aliased with one: see
+    :func:`alias_matrix`.
+
+    Parameters
+    ----------
+    factors : Mapping[Any, Sequence[float]]
+        Factor names mapped to ``[low, high]``.
+    runs : int, optional
+        Number of runs (a multiple of 4, more than the number of factors).
+        By default the smallest that fits.
+    centre_points : int, optional
+        How many centre points to add, by default 0.
+    replicates : int, optional
+        How many times to run the design, by default 1.
+    randomise : bool, optional
+        Whether to shuffle into a random run order, by default True.
+    seed : int, optional
+        Seed for the random run order.
+    coded : bool, optional
+        Return coded units (-1, +1) rather than real values.
+
+    Returns
+    -------
+    pd.DataFrame
+        One row per run, indexed by standard order.
+    """
+    _check_factors(factors)
+    k = len(factors)
+    if runs is None:
+        runs = plackett_burman_runs(k)
+    if runs <= k:
+        raise ValueError(f"{runs} runs can hold at most {runs - 1} factors")
+    H = hadamard_matrix(runs)
+    if H is None:
+        raise ValueError(
+            f"DoENUT cannot build a {runs}-run Plackett-Burman design; "
+            f"try {plackett_burman_runs(runs - 1)}"
+        )
+    # make the first row and column all +1; the column is the intercept and
+    # is dropped, and the row becomes the all-low run, as in the usual tables
+    H = H * H[:1, :]
+    H = H * H[:, :1]
+    matrix = -H[:, 1 : k + 1]
+    return _finish_design(
+        matrix, factors, centre_points, replicates, randomise, seed, coded
+    )
+
+
+def definitive_screening(
+    factors: Factors,
+    extra_centre_points: int = 0,
+    randomise: bool = True,
+    seed: Optional[int] = None,
+    coded: bool = False,
+) -> pd.DataFrame:
+    """Build a definitive screening design (Jones and Nachtsheim, 2011).
+
+    Each factor has three levels. Runs come in mirror-image pairs, plus a
+    centre point, so for m factors (m even) there are 2m + 1 runs. Main
+    effects are not aliased with any two-factor interaction or squared
+    term, and squared terms can be estimated, so curvature is found during
+    screening.
+
+    For an odd number of factors, or when no conference matrix of the
+    right size is available, the design is built for more factors and the
+    extra columns are dropped (as Jones and Nachtsheim recommend), which
+    adds a few runs.
+
+    Parameters
+    ----------
+    factors : Mapping[Any, Sequence[float]]
+        Factor names mapped to ``[low, high]``. Needs at least 3 factors.
+    extra_centre_points : int, optional
+        Centre points to add beyond the one built in, by default 0.
+    randomise : bool, optional
+        Whether to shuffle into a random run order, by default True.
+    seed : int, optional
+        Seed for the random run order.
+    coded : bool, optional
+        Return coded units (-1, 0, +1) rather than real values.
+
+    Returns
+    -------
+    pd.DataFrame
+        One row per run, indexed by standard order: the conference matrix
+        runs, their mirror images, then the centre points.
+    """
+    _check_factors(factors)
+    k = len(factors)
+    if k < 3:
+        raise ValueError("A definitive screening design needs at least 3 factors")
+    m = k + (k % 2)
+    C = conference_matrix(m)
+    while C is None:
+        m += 2
+        C = conference_matrix(m)
+    C = C[:, :k]
+    matrix = np.vstack([C, -C])
+    return _finish_design(
+        matrix, factors, 1 + extra_centre_points, 1, randomise, seed, coded
+    )
+
+
+# ---------------------------------------------------------------------------
+# Aliasing
+# ---------------------------------------------------------------------------
+
+
+def alias_structure(
+    generators: Sequence[str], n_factors: int, max_order: int = 2
+) -> List[str]:
+    """List what is aliased with what in a regular fractional factorial.
+
+    Parameters
+    ----------
+    generators : Sequence[str]
+        The design generators, e.g. ``["D=AB", "E=AC"]``.
+    n_factors : int
+        Total number of factors.
+    max_order : int, optional
+        Show effects up to this many factors (2 = main effects and
+        two-factor interactions, the default).
+
+    Returns
+    -------
+    List[str]
+        One line per group of aliased effects, e.g. ``"A = BD = CE"``. Only
+        groups holding an effect of order ``max_order`` or less are listed,
+        and only those effects are shown in each line.
+    """
+    relation = defining_relation(generators, n_factors) if generators else []
+    words = [
+        (_word_to_mask(w.lstrip("-")), -1 if w.startswith("-") else 1)
+        for w in relation
+    ]
+
+    def name(mask, sign):
+        return ("-" if sign < 0 else "") + _mask_to_word(mask)
+
+    seen = set()
+    lines = []
+    for order in range(1, max_order + 1):
+        for combo in itertools.combinations(range(n_factors), order):
+            mask = sum(1 << i for i in combo)
+            if mask in seen:
+                continue
+            group = [(mask, 1)] + [(mask ^ w, s) for w, s in words]
+            seen.update(g for g, _ in group)
+            shown = [
+                name(g, s)
+                for g, s in group[1:]
+                if 0 < bin(g).count("1") <= max_order
+            ]
+            lines.append(" = ".join([name(mask, 1)] + shown))
+    return lines
+
+
+def _effect_columns(
+    coded: pd.DataFrame, labels: Sequence[str], joiner: str, quadratic: bool
+) -> Tuple[List[str], np.ndarray]:
+    x = coded.to_numpy(dtype=float)
+    names, cols = [], []
+    for i, j in itertools.combinations(range(x.shape[1]), 2):
+        names.append(f"{labels[i]}{joiner}{labels[j]}")
+        cols.append(x[:, i] * x[:, j])
+    if quadratic:
+        for i in range(x.shape[1]):
+            names.append(f"{labels[i]}²")
+            cols.append(x[:, i] ** 2)
+    return names, np.column_stack(cols)
+
+
+def alias_matrix(
+    design: pd.DataFrame,
+    factors: Optional[Factors] = None,
+    quadratic: bool = False,
+    labels: str = "letters",
+) -> pd.DataFrame:
+    """How much each main effect is biased by each two-factor interaction.
+
+    If you fit a main-effects model and the true model also has the
+    two-factor interactions (and, with ``quadratic=True``, squared terms),
+    each estimated main effect picks up these multiples of the terms left
+    out. 0 means clear, +/-1 means fully aliased, anything between means
+    partly aliased.
+
+    This is the matrix A = (X1'X1)^-1 X1'X2, where X1 holds the intercept
+    and main effects and X2 the terms left out.
+
+    Parameters
+    ----------
+    design : pd.DataFrame
+        The design. In real units, give ``factors`` too; in coded units,
+        leave it out.
+    factors : Mapping[Any, Sequence[float]], optional
+        Factor ranges, used to convert a real-unit design to coded units.
+    quadratic : bool, optional
+        Also include squared terms, by default False.
+    labels : str, optional
+        ``"letters"`` (A, B, C...) or ``"names"`` (the column names).
+
+    Returns
+    -------
+    pd.DataFrame
+        One row per main effect, one column per term left out.
+    """
+    if factors is not None:
+        coded_design = real_to_coded(design[list(factors)], factors)
+    else:
+        coded_design = design
+    columns = list(coded_design.columns)
+    if labels == "letters":
+        main_names, joiner = [factor_letter(i) for i in range(len(columns))], ""
+    elif labels == "names":
+        main_names, joiner = [str(c) for c in columns], " × "
+    else:
+        raise ValueError('labels must be "letters" or "names"')
+    x = coded_design.to_numpy(dtype=float)
+    X1 = np.column_stack([np.ones(len(x)), x])
+    names, X2 = _effect_columns(coded_design, main_names, joiner, quadratic)
+    A = np.linalg.pinv(X1.T @ X1) @ X1.T @ X2
+    A[np.abs(A) < 1e-10] = 0.0
+    return pd.DataFrame(A[1:], index=main_names, columns=names)

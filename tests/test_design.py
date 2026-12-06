@@ -423,3 +423,130 @@ def test_box_behnken_errors():
         design.box_behnken(_factors(2))
     with pytest.raises(ValueError):
         design.box_behnken(_factors(8))
+
+
+# --- screening designs and aliasing ----------------------------------------
+
+
+@pytest.mark.parametrize("n", [n for n in range(4, 101, 4) if n not in (52, 92, 100)])
+def test_hadamard_matrices(n):
+    H = design.hadamard_matrix(n)
+    assert H is not None
+    assert set(np.unique(H)) == {-1.0, 1.0}
+    np.testing.assert_allclose(H.T @ H, n * np.eye(n))
+
+
+def test_hadamard_unavailable():
+    assert design.hadamard_matrix(6) is None
+    assert design.hadamard_matrix(92) is None
+
+
+@pytest.mark.parametrize("m", [2, 4, 6, 8, 10, 12, 14, 18, 20, 24, 30, 32])
+def test_conference_matrices(m):
+    C = design.conference_matrix(m)
+    np.testing.assert_allclose(np.diag(C), 0)
+    off = C[~np.eye(m, dtype=bool)]
+    assert set(np.unique(off)) == {-1.0, 1.0}
+    np.testing.assert_allclose(C.T @ C, (m - 1) * np.eye(m))
+
+
+def test_conference_unavailable():
+    assert design.conference_matrix(16) is None
+
+
+@pytest.mark.parametrize(
+    "k, runs", [(3, 4), (4, 8), (7, 8), (8, 12), (11, 12), (12, 16), (19, 20), (23, 24), (27, 28)]
+)
+def test_plackett_burman(k, runs):
+    actual = design.plackett_burman(_factors(k), randomise=False, coded=True)
+    assert len(actual) == runs
+    assert _is_orthogonal(actual)
+    # first run is all low
+    assert (actual.iloc[0] == -1).all()
+
+
+def test_plackett_burman_12_is_the_classic_cyclic_design():
+    actual = design.plackett_burman(_factors(11), randomise=False, coded=True)
+    first = [1, 1, -1, 1, 1, 1, -1, -1, -1, 1, -1]
+    m = actual.to_numpy()
+    for i in range(11):
+        np.testing.assert_array_equal(m[i + 1], np.roll(first, i))
+
+
+def test_plackett_burman_choose_runs_and_errors():
+    assert len(design.plackett_burman(_factors(5), runs=12, randomise=False)) == 12
+    with pytest.raises(ValueError):
+        design.plackett_burman(_factors(5), runs=4)
+    with pytest.raises(ValueError):
+        design.plackett_burman(_factors(5), runs=92)
+
+
+def test_plackett_burman_real_units():
+    actual = design.plackett_burman(FACTORS, randomise=False)
+    assert set(actual["Temperature"]) == {20, 80}
+
+
+def test_plackett_burman_12_partial_aliasing():
+    pb = design.plackett_burman(_factors(11), randomise=False, coded=True)
+    a = design.alias_matrix(pb)
+    # every main effect is partly aliased with the 2FIs not involving it
+    assert set(np.round(np.abs(a.to_numpy()), 6).ravel()) == {0, round(1 / 3, 6)}
+    assert a.loc["A", "AB"] == 0
+
+
+@pytest.mark.parametrize("k, runs", [(3, 9), (4, 9), (5, 13), (6, 13), (8, 17), (10, 21), (12, 25), (15, 37)])
+def test_definitive_screening(k, runs):
+    actual = design.definitive_screening(_factors(k), randomise=False, coded=True)
+    assert len(actual) == runs
+    m = actual.to_numpy()
+    assert set(np.unique(m)) == {-1.0, 0.0, 1.0}
+    # mirror-image pairs and a centre point
+    n = (runs - 1) // 2
+    np.testing.assert_array_equal(m[:n], -m[n : 2 * n])
+    assert (m[-1] == 0).all()
+    # main effects orthogonal to each other
+    gram = m.T @ m
+    np.testing.assert_allclose(gram - np.diag(np.diag(gram)), 0, atol=1e-9)
+    # main effects clear of every 2FI and squared term
+    a = design.alias_matrix(actual, quadratic=True)
+    assert (a.to_numpy() == 0).all()
+
+
+def test_definitive_screening_extra_centres_and_errors():
+    actual = design.definitive_screening(
+        _factors(6), extra_centre_points=2, randomise=False
+    )
+    assert len(actual) == 15
+    with pytest.raises(ValueError):
+        design.definitive_screening(_factors(2))
+
+
+def test_alias_structure():
+    assert design.alias_structure(["D=AB", "E=AC"], 5) == [
+        "A = BD = CE", "B = AD", "C = AE", "D = AB", "E = AC",
+        "BC = DE", "BE = CD",
+    ]
+    assert design.alias_structure(["C=-AB"], 3) == ["A = -BC", "B = -AC", "C = -AB"]
+    assert design.alias_structure(["D=ABC"], 4, max_order=1) == ["A", "B", "C", "D"]
+    assert design.alias_structure([], 3) == [
+        "A", "B", "C", "AB", "AC", "BC",
+    ]
+
+
+def test_alias_matrix_matches_alias_structure():
+    frac = design.fractional_factorial(
+        _factors(5), generators=["D=AB", "E=AC"], randomise=False, coded=True
+    )
+    a = design.alias_matrix(frac)
+    # sign of the alias follows the sign in the design (all + here)
+    assert a.loc["A", "BD"] == 1 and a.loc["A", "CE"] == 1
+    assert a.loc["D", "AB"] == 1
+    assert a.loc["A", "BC"] == 0
+
+
+def test_alias_matrix_real_units_and_names():
+    runs = design.fractional_factorial(FACTORS, generators=["C=AB"], randomise=False)
+    a = design.alias_matrix(runs, FACTORS, labels="names")
+    assert a.loc["pH", "Temperature × Time"] == 1
+    with pytest.raises(ValueError):
+        design.alias_matrix(runs, FACTORS, labels="emoji")
