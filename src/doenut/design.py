@@ -58,7 +58,66 @@ logger = doenut.utils.initialise_log(__name__, logging.INFO)
 #: Letters used to label factors. ``I`` is skipped, as is standard.
 FACTOR_LETTERS = "ABCDEFGHJKLMNOPQRSTUVWXYZ"
 
-Factors = Mapping[Any, Sequence[float]]
+Factors = Mapping[Any, Sequence[Any]]
+
+
+class Categorical(tuple):
+    """The levels of a categorical (qualitative) factor.
+
+    Use it in a factors dictionary for a factor whose levels are names, not
+    numbers, such as a solvent or a supplier::
+
+        factors = {
+            "Temperature": [20, 80],
+            "Solvent": Categorical(["water", "ethanol"]),
+        }
+
+    A list of strings is also treated as categorical, so
+    ``"Solvent": ["water", "ethanol"]`` works too. ``Categorical`` is needed
+    for levels that are numbers but have no order, such as batch 1, 2, 3.
+    """
+
+    def __new__(cls, levels: Iterable[Any]):
+        return super().__new__(cls, levels)
+
+    def __repr__(self) -> str:
+        return f"Categorical({list(self)!r})"
+
+
+def is_categorical(levels: Iterable[Any]) -> bool:
+    """Whether a factor's levels are categorical (names rather than numbers)."""
+    if isinstance(levels, Categorical):
+        return True
+    return any(isinstance(v, str) for v in levels)
+
+
+def _categorical_factors(factors: Factors) -> Dict[Any, List[Any]]:
+    """The categorical factors, mapped to their distinct levels in order."""
+    result = {}
+    for name, levels in factors.items():
+        if is_categorical(levels):
+            result[name] = list(dict.fromkeys(levels))
+    return result
+
+
+def _require_two_level_categoricals(factors: Factors, what: str) -> None:
+    for name, levels in _categorical_factors(factors).items():
+        if len(levels) != 2:
+            raise ValueError(
+                f"{what} can only use categorical factors with two levels, "
+                f"but {name!r} has {len(levels)}. Use full_factorial, or build "
+                "the design without it and use cross() to repeat it for each "
+                "level."
+            )
+
+
+def _forbid_categoricals(factors: Factors, what: str) -> None:
+    if _categorical_factors(factors):
+        raise ValueError(
+            f"{what} needs every factor to be numeric. Build the design for "
+            "the numeric factors and use cross() to repeat it for each level "
+            "of the categorical factors."
+        )
 
 # Minimum aberration 2-level fractional factorial designs, as tabulated in
 # the NIST/SEMATECH e-Handbook of Statistical Methods, section 5.3.3.4.7
@@ -153,6 +212,8 @@ def _check_factors(factors: Factors) -> None:
             raise ValueError(
                 f"Factor {name!r} needs at least two levels, got {values}"
             )
+        if is_categorical(values) and len(set(values)) < len(values):
+            raise ValueError(f"Categorical factor {name!r} repeats a level")
 
 
 def factor_ranges(factors: Factors) -> Dict[Any, Tuple[float, float]]:
@@ -166,11 +227,14 @@ def factor_ranges(factors: Factors) -> Dict[Any, Tuple[float, float]]:
     Returns
     -------
     Dict[Any, Tuple[float, float]]
-        Factor names mapped to their (min, max).
+        Numeric factor names mapped to their (min, max). Categorical factors
+        are left out.
     """
     _check_factors(factors)
     result = {}
     for name, levels in factors.items():
+        if is_categorical(levels):
+            continue
         low, high = min(levels), max(levels)
         if low == high:
             raise ValueError(f"Factor {name!r} has the same low and high level")
@@ -184,8 +248,8 @@ def coded_to_real(design: pd.DataFrame, factors: Factors) -> pd.DataFrame:
     Parameters
     ----------
     design : pd.DataFrame
-        Design in coded units. Columns not named in ``factors`` are left as
-        they are.
+        Design in coded units. Columns not named in ``factors``, and
+        categorical factors, are left as they are.
     factors : Mapping[Any, Sequence[float]]
         Factor names mapped to their levels (the min and max are used).
 
@@ -208,8 +272,8 @@ def real_to_coded(design: pd.DataFrame, factors: Factors) -> pd.DataFrame:
     Parameters
     ----------
     design : pd.DataFrame
-        Design in real units. Columns not named in ``factors`` are left as
-        they are.
+        Design in real units. Columns not named in ``factors``, and
+        categorical factors, are left as they are.
     factors : Mapping[Any, Sequence[float]]
         Factor names mapped to their levels (the min and max are used).
 
@@ -508,23 +572,71 @@ def _finish_design(
     randomise: bool,
     seed: Optional[int],
     coded_units: bool,
+    categorical_as_signs: bool = True,
+    blocks: Optional[np.ndarray] = None,
 ) -> pd.DataFrame:
-    """Add replicates and centre points, randomise, and convert units."""
+    """Add replicates, centre points and blocks, randomise, and convert units.
+
+    ``coded`` has one column per factor. Numeric factors are in coded units.
+    Categorical factors hold -1/+1 when ``categorical_as_signs`` (two-level
+    designs), otherwise the index of their level. ``blocks``, if given,
+    holds a block index (from 0) for each row of ``coded``.
+    """
     if replicates < 1:
         raise ValueError("replicates must be at least 1")
     if centre_points < 0:
         raise ValueError("centre_points cannot be negative")
     names = list(factors.keys())
-    matrix = np.tile(coded, (replicates, 1))
+    categorical = _categorical_factors(factors)
+    cat_cols = [names.index(n) for n in categorical]
+    matrix = np.array(coded, dtype=float)
+    if categorical_as_signs and cat_cols:
+        matrix[:, cat_cols] = (matrix[:, cat_cols] + 1) / 2
+
+    n_blocks = 1 if blocks is None else int(blocks.max()) + 1
+    block_ids = np.zeros(len(matrix), dtype=int) if blocks is None else blocks
+    parts, part_blocks = [], []
+    for r in range(replicates):
+        parts.append(matrix)
+        part_blocks.append(block_ids + r * n_blocks)
+    # centre points: numeric factors at 0, for every combination of the
+    # categorical levels, in every block
     if centre_points:
-        matrix = np.vstack([matrix, np.zeros((centre_points, len(names)))])
+        combos = list(
+            itertools.product(*(range(len(v)) for v in categorical.values()))
+        )
+        for r in range(replicates if blocks is not None else 1):
+            for b in range(n_blocks):
+                for combo in combos:
+                    row = np.zeros(len(names))
+                    row[cat_cols] = combo
+                    parts.append(np.tile(row, (centre_points, 1)))
+                    part_blocks.append(np.full(centre_points, b + r * n_blocks))
+    matrix = np.vstack(parts)
+    block_col = np.concatenate(part_blocks)
+    if blocks is not None:
+        # keep each block together, in order
+        order = np.argsort(block_col, kind="stable")
+        matrix, block_col = matrix[order], block_col[order]
     design = pd.DataFrame(matrix, columns=names)
     design.index = pd.RangeIndex(1, len(design) + 1, name="std_order")
+    if blocks is not None:
+        design["Block"] = block_col + 1
     if randomise:
         rng = np.random.default_rng(seed)
-        design = design.iloc[rng.permutation(len(design))]
+        if blocks is None:
+            design = design.iloc[rng.permutation(len(design))]
+        else:
+            # randomise within each block; blocks stay in order
+            positions = np.arange(len(design))
+            shuffled = np.concatenate(
+                [rng.permutation(positions[block_col == b]) for b in np.unique(block_col)]
+            )
+            design = design.iloc[shuffled]
     if not coded_units:
         design = coded_to_real(design, factors)
+    for name, levels in categorical.items():
+        design[name] = [levels[int(round(i))] for i in design[name]]
     return design
 
 
@@ -535,15 +647,23 @@ def full_factorial(
     randomise: bool = True,
     seed: Optional[int] = None,
     coded: bool = False,
+    blocks: int = 1,
+    block_words: Optional[Sequence[str]] = None,
 ) -> pd.DataFrame:
     """Build a two-level full factorial design (2^k runs).
+
+    Categorical factors may have any number of levels: the two-level design
+    in the other factors is run at every combination of their levels.
 
     Parameters
     ----------
     factors : Mapping[Any, Sequence[float]]
-        Factor names mapped to ``[low, high]``.
+        Factor names mapped to ``[low, high]``, or to a list of level names
+        for a categorical factor (see :class:`Categorical`).
     centre_points : int, optional
-        How many centre points to add, by default 0.
+        How many centre points to add, by default 0. With categorical
+        factors, or blocks, this many are added at every combination of
+        categorical levels and in every block.
     replicates : int, optional
         How many times to run the whole factorial part, by default 1.
         Centre points are not replicated: set ``centre_points`` to the total
@@ -554,7 +674,15 @@ def full_factorial(
         Seed for the random run order, so it can be reproduced.
     coded : bool, optional
         Return coded units (-1, 0, +1) rather than real values, by default
-        False.
+        False. Categorical factors always show their level names.
+    blocks : int, optional
+        Split the runs into this many blocks (1, 2, 4, 8...), each run in
+        one block, e.g. one per day. Blocks are confounded with high-order
+        interactions, chosen by :func:`block_generators`, and a ``Block``
+        column is added. Runs are randomised within each block.
+    block_words : Sequence[str], optional
+        Choose the interactions to confound with blocks yourself, e.g.
+        ``["ABC"]`` for two blocks.
 
     Returns
     -------
@@ -562,9 +690,39 @@ def full_factorial(
         One row per run, indexed by standard order.
     """
     _check_factors(factors)
-    coded_matrix = _two_level_matrix(len(factors))
+    names = list(factors.keys())
+    categorical = _categorical_factors(factors)
+    multi = {n: v for n, v in categorical.items() if len(v) > 2}
+    two_level = [n for n in names if n not in multi]
+    corners = _two_level_matrix(len(two_level))
+    if multi:
+        if blocks > 1:
+            raise ValueError(
+                "Blocking is only available when every categorical factor has "
+                "two levels"
+            )
+        # cross the two-level part with every combination of the
+        # many-level categorical factors (which change slowest)
+        combos = np.array(
+            list(itertools.product(*(range(len(v)) for v in multi.values())))
+        )
+        rows = []
+        for combo in combos:
+            part = np.zeros((len(corners), len(names)))
+            for j, n in enumerate(two_level):
+                col = corners[:, j]
+                part[:, names.index(n)] = (col + 1) / 2 if n in categorical else col
+            for j, n in enumerate(multi):
+                part[:, names.index(n)] = combo[j]
+            rows.append(part)
+        return _finish_design(
+            np.vstack(rows), factors, centre_points, replicates, randomise,
+            seed, coded, categorical_as_signs=False,
+        )
+    block_ids = _block_ids(corners, len(names), blocks, [], block_words)
     return _finish_design(
-        coded_matrix, factors, centre_points, replicates, randomise, seed, coded
+        corners, factors, centre_points, replicates, randomise, seed, coded,
+        blocks=block_ids,
     )
 
 
@@ -577,6 +735,8 @@ def fractional_factorial(
     randomise: bool = True,
     seed: Optional[int] = None,
     coded: bool = False,
+    blocks: int = 1,
+    block_words: Optional[Sequence[str]] = None,
 ) -> pd.DataFrame:
     """Build a two-level fractional factorial design (2^(k-p) runs).
 
@@ -606,13 +766,26 @@ def fractional_factorial(
         Seed for the random run order.
     coded : bool, optional
         Return coded units (-1, 0, +1) rather than real values.
+    blocks : int, optional
+        Split the runs into this many blocks (1, 2, 4...), as in
+        :func:`full_factorial`. The blocks are confounded with effects
+        chosen to keep main effects and two-factor interactions clear where
+        possible.
+    block_words : Sequence[str], optional
+        Choose the interactions to confound with blocks yourself.
 
     Returns
     -------
     pd.DataFrame
         One row per run, indexed by standard order.
+
+    Notes
+    -----
+    Categorical factors with two levels can be used; their levels take the
+    place of low and high.
     """
     _check_factors(factors)
+    _require_two_level_categoricals(factors, "A fractional factorial")
     n_factors = len(factors)
     if (resolution is None) == (generators is None):
         raise ValueError("Give exactly one of resolution or generators")
@@ -629,8 +802,10 @@ def fractional_factorial(
                 f"(resolution {design_resolution(generators, n_factors)})"
             )
     coded_matrix = _fractional_matrix(n_factors, generators)
+    block_ids = _block_ids(coded_matrix, n_factors, blocks, generators, block_words)
     return _finish_design(
-        coded_matrix, factors, centre_points, replicates, randomise, seed, coded
+        coded_matrix, factors, centre_points, replicates, randomise, seed, coded,
+        blocks=block_ids,
     )
 
 
@@ -805,6 +980,7 @@ def central_composite(
         then the centre points.
     """
     _check_factors(factors)
+    _forbid_categoricals(factors, "A central composite design")
     n_factors = len(factors)
     if n_factors < 2:
         raise ValueError("A central composite design needs at least two factors")
@@ -895,6 +1071,7 @@ def box_behnken(
         One row per run, indexed by standard order.
     """
     _check_factors(factors)
+    _forbid_categoricals(factors, "A Box-Behnken design")
     n_factors = len(factors)
     if not 3 <= n_factors <= 7:
         raise ValueError("Box-Behnken designs are available for 3 to 7 factors")
@@ -1073,6 +1250,7 @@ def plackett_burman(
         One row per run, indexed by standard order.
     """
     _check_factors(factors)
+    _require_two_level_categoricals(factors, "A Plackett-Burman design")
     k = len(factors)
     if runs is None:
         runs = plackett_burman_runs(k)
@@ -1134,6 +1312,7 @@ def definitive_screening(
         runs, their mirror images, then the centre points.
     """
     _check_factors(factors)
+    _forbid_categoricals(factors, "A definitive screening design")
     k = len(factors)
     if k < 3:
         raise ValueError("A definitive screening design needs at least 3 factors")
@@ -1269,3 +1448,177 @@ def alias_matrix(
     A = np.linalg.pinv(X1.T @ X1) @ X1.T @ X2
     A[np.abs(A) < 1e-10] = 0.0
     return pd.DataFrame(A[1:], index=main_names, columns=names)
+
+
+# ---------------------------------------------------------------------------
+# Blocking and crossing
+# ---------------------------------------------------------------------------
+
+# How many sets of block words to try before taking the best found so far.
+_BLOCK_SEARCH_BUDGET = 20_000
+
+
+def _alias_group_length(word: int, defining: Sequence[int]) -> int:
+    """Length of the shortest effect aliased with this word."""
+    return min(bin(word ^ d).count("1") for d in [0, *defining])
+
+
+def block_generators(
+    n_factors: int,
+    n_blocks: int,
+    generators: Optional[Sequence[str]] = None,
+) -> List[str]:
+    """Choose which interactions to confound with blocks.
+
+    Blocking a two-level design into 2^q blocks needs q block words; the
+    blocks are then confounded with those words and every product of them.
+    This picks words so that the shortest effect confounded with blocks is
+    as long as possible (so main effects and two-factor interactions stay
+    clear where they can), and then so that as few effects as possible are
+    that short.
+
+    Parameters
+    ----------
+    n_factors : int
+        Total number of factors.
+    n_blocks : int
+        Number of blocks: a power of two.
+    generators : Sequence[str], optional
+        The generators of a fractional factorial, if the design is one.
+
+    Returns
+    -------
+    List[str]
+        The block words, e.g. ``["ABC"]`` for two blocks of a 2^3 design.
+    """
+    if n_blocks < 1 or n_blocks & (n_blocks - 1):
+        raise ValueError("The number of blocks must be a power of two")
+    q = n_blocks.bit_length() - 1
+    if q == 0:
+        return []
+    generators = list(generators or [])
+    p = len(generators)
+    n_base = n_factors - p
+    if q >= n_base:
+        raise ValueError(
+            f"A design with {2 ** n_base} runs cannot be split into "
+            f"{n_blocks} blocks"
+        )
+    defining = [
+        _word_to_mask(w.lstrip("-"))
+        for w in (defining_relation(generators, n_factors) if generators else [])
+    ]
+    # every effect is aliased with a word of the base factors, so search those
+    candidates = [
+        sum(1 << i for i in combo)
+        for size in range(n_base, 0, -1)
+        for combo in itertools.combinations(range(n_base), size)
+    ]
+    best, best_score = None, None
+    for tried, combo in enumerate(itertools.combinations(candidates, q)):
+        if tried >= _BLOCK_SEARCH_BUDGET:
+            break
+        lengths = []
+        for r in range(1, q + 1):
+            for subset in itertools.combinations(combo, r):
+                word = 0
+                for w in subset:
+                    word ^= w
+                lengths.append(_alias_group_length(word, defining) if word else 0)
+        shortest = min(lengths)
+        score = (shortest, -lengths.count(shortest))
+        if best_score is None or score > best_score:
+            best, best_score = combo, score
+    return [_mask_to_word(w) for w in best]
+
+
+def _block_ids(
+    coded: np.ndarray,
+    n_factors: int,
+    n_blocks: int,
+    generators: Sequence[str],
+    block_words: Optional[Sequence[str]],
+) -> Optional[np.ndarray]:
+    """Block index (from 0) for each run of a two-level design."""
+    if block_words is None:
+        if n_blocks == 1:
+            return None
+        block_words = block_generators(n_factors, n_blocks, generators)
+    elif len(block_words) and 2 ** len(block_words) != n_blocks and n_blocks != 1:
+        raise ValueError(
+            f"{len(block_words)} block words make {2 ** len(block_words)} "
+            f"blocks, not {n_blocks}"
+        )
+    if not block_words:
+        return None
+    ids = np.zeros(len(coded), dtype=int)
+    for bit, word in enumerate(block_words):
+        mask = _word_to_mask(word)
+        if mask >> n_factors:
+            raise ValueError(f"Block word {word!r} uses a factor not in the design")
+        sign = np.ones(len(coded))
+        for i in range(n_factors):
+            if mask >> i & 1:
+                sign = sign * coded[:, i]
+        ids += (sign > 0).astype(int) << bit
+    words_all = []
+    for r in range(1, len(block_words) + 1):
+        for subset in itertools.combinations(block_words, r):
+            word = 0
+            for w in subset:
+                word ^= _word_to_mask(w)
+            words_all.append(_mask_to_word(word))
+    logger.info(f"Blocks are confounded with {', '.join(words_all)}")
+    return ids
+
+
+def cross(
+    design: pd.DataFrame,
+    factors: Mapping[Any, Iterable[Any]],
+    randomise: bool = True,
+    seed: Optional[int] = None,
+) -> pd.DataFrame:
+    """Repeat a design at every combination of some extra factors' levels.
+
+    Use this to add categorical factors to designs that cannot hold them
+    directly, such as a central composite or Box-Behnken design: the whole
+    design is run once for each solvent, catalyst, and so on.
+
+    Parameters
+    ----------
+    design : pd.DataFrame
+        The design to repeat, e.g. from :func:`central_composite`. Its rows
+        are put back into standard order first.
+    factors : Mapping[Any, Iterable[Any]]
+        The extra factors and their levels, e.g.
+        ``{"Solvent": ["water", "ethanol"]}``.
+    randomise : bool, optional
+        Whether to shuffle the combined design into a random run order, by
+        default True.
+    seed : int, optional
+        Seed for the random run order.
+
+    Returns
+    -------
+    pd.DataFrame
+        The combined design, with the extra factors as new columns (they
+        change slowest in standard order), indexed by a new standard order.
+    """
+    if not isinstance(factors, Mapping) or not factors:
+        raise ValueError("Give the extra factors as a dictionary of levels")
+    clash = [n for n in factors if n in design.columns]
+    if clash:
+        raise ValueError(f"The design already has columns {clash}")
+    base = design.sort_index()
+    parts = []
+    for combo in itertools.product(*(list(v) for v in factors.values())):
+        part = base.copy()
+        for name, level in zip(factors, combo):
+            part[name] = level
+        parts.append(part)
+    result = pd.concat(parts, ignore_index=True)
+    result.index = pd.RangeIndex(1, len(result) + 1, name="std_order")
+    if randomise:
+        rng = np.random.default_rng(seed)
+        result = result.iloc[rng.permutation(len(result))]
+    return result

@@ -560,3 +560,177 @@ def test_generator_search_large_designs(k, resolution):
     gens = design.fractional_factorial_generators(k, resolution)
     assert design.design_resolution(gens, k) >= resolution
     assert time.time() - start < 20
+
+
+# --- categorical factors, blocking and crossing -----------------------------
+
+MIXED = {"Temperature": [20, 80], "Time": [10, 30], "Solvent": ["water", "ethanol"]}
+
+
+def test_is_categorical():
+    assert design.is_categorical(["water", "ethanol"])
+    assert design.is_categorical(design.Categorical([1, 2, 3]))
+    assert not design.is_categorical([20, 80])
+    assert "Solvent" not in design.factor_ranges(MIXED)
+
+
+def test_full_factorial_two_level_categorical():
+    actual = design.full_factorial(MIXED, centre_points=2, randomise=False)
+    assert len(actual) == 8 + 2 * 2
+    assert set(actual["Solvent"]) == {"water", "ethanol"}
+    corners = actual.iloc[:8]
+    assert (corners.groupby("Solvent").size() == 4).all()
+    centres = actual.iloc[8:]
+    assert (centres["Temperature"] == 50).all()
+    assert sorted(centres["Solvent"]) == ["ethanol", "ethanol", "water", "water"]
+    coded = design.full_factorial(MIXED, randomise=False, coded=True)
+    assert set(coded["Temperature"]) == {-1.0, 1.0}
+    assert set(coded["Solvent"]) == {"water", "ethanol"}
+
+
+def test_full_factorial_many_level_categorical():
+    factors = {
+        "Temperature": [20, 80],
+        "Time": [10, 30],
+        "Solvent": design.Categorical(["water", "ethanol", "toluene"]),
+    }
+    actual = design.full_factorial(factors, centre_points=1, replicates=2, randomise=False)
+    assert len(actual) == 2 * 4 * 3 + 3
+    # every solvent gets the whole 2^2 design
+    for solvent, part in actual.iloc[:12].groupby("Solvent"):
+        assert len(part) == 4
+        assert len(part[["Temperature", "Time"]].drop_duplicates()) == 4
+    assert list(actual.iloc[-3:]["Solvent"]) == ["water", "ethanol", "toluene"]
+    with pytest.raises(ValueError):
+        design.full_factorial(factors, blocks=2)
+
+
+def test_categorical_repeated_level_rejected():
+    with pytest.raises(ValueError):
+        design.full_factorial({"A": [0, 1], "S": ["x", "x"]})
+
+
+def test_fractional_and_pb_with_two_level_categorical():
+    factors = {**MIXED, "pH": [4, 8]}
+    frac = design.fractional_factorial(factors, resolution=4, randomise=False)
+    assert len(frac) == 8
+    pb = design.plackett_burman(factors, runs=8, randomise=False)
+    assert set(pb["Solvent"]) == {"water", "ethanol"}
+    three = {**factors, "Solvent": ["a", "b", "c"]}
+    with pytest.raises(ValueError):
+        design.fractional_factorial(three, resolution=3)
+    with pytest.raises(ValueError):
+        design.plackett_burman(three)
+
+
+@pytest.mark.parametrize(
+    "builder",
+    [
+        lambda f: design.central_composite(f),
+        lambda f: design.box_behnken(f),
+        lambda f: design.definitive_screening(f),
+    ],
+)
+def test_response_surface_designs_reject_categoricals(builder):
+    with pytest.raises(ValueError, match="cross"):
+        builder({**MIXED, "pH": [4, 8]})
+
+
+def test_cross():
+    ccd = design.central_composite(
+        {"T": [20, 80], "t": [10, 30]}, centre_points=2, seed=3
+    )
+    actual = design.cross(ccd, {"Solvent": ["water", "ethanol"]}, randomise=False)
+    assert len(actual) == 2 * len(ccd)
+    assert list(actual.index) == list(range(1, 2 * len(ccd) + 1))
+    water = actual[actual["Solvent"] == "water"][["T", "t"]].reset_index(drop=True)
+    pd.testing.assert_frame_equal(water, ccd.sort_index()[["T", "t"]].reset_index(drop=True))
+    with pytest.raises(ValueError):
+        design.cross(actual, {"Solvent": ["x", "y"]})
+    with pytest.raises(ValueError):
+        design.cross(ccd, {})
+
+
+@pytest.mark.parametrize(
+    "k, n_blocks, expected",
+    [
+        (3, 2, ["ABC"]),
+        (4, 2, ["ABCD"]),
+        (5, 2, ["ABCDE"]),
+        (6, 8, ["ABCD", "ABEF", "ACE"]),
+    ],
+)
+def test_block_generators(k, n_blocks, expected):
+    assert design.block_generators(k, n_blocks) == expected
+
+
+def test_block_generators_four_blocks_keep_main_effects_and_2fis_clear():
+    for k in (4, 5, 6):
+        words = design.block_generators(k, 4)
+        a, b = (design._word_to_mask(w) for w in words)
+        for w in (a, b, a ^ b):
+            assert bin(w).count("1") >= 2
+        if k >= 5:
+            assert min(bin(w).count("1") for w in (a, b, a ^ b)) >= 3
+
+
+def test_block_generators_errors():
+    with pytest.raises(ValueError):
+        design.block_generators(3, 3)
+    with pytest.raises(ValueError):
+        design.block_generators(3, 8)
+    assert design.block_generators(3, 1) == []
+
+
+def test_full_factorial_blocks():
+    actual = design.full_factorial(
+        _factors(3), blocks=2, centre_points=2, randomise=False, coded=True
+    )
+    assert list(actual.columns) == ["x0", "x1", "x2", "Block"]
+    assert len(actual) == 8 + 2 * 2
+    for block, part in actual.groupby("Block"):
+        corners = part[(part[["x0", "x1", "x2"]] != 0).any(axis=1)]
+        assert len(corners) == 4
+        # block 1 holds the runs where ABC = -1
+        abc = corners.prod(axis=1, numeric_only=True) / block
+        assert len(set(np.sign(corners["x0"] * corners["x1"] * corners["x2"]))) == 1
+        assert ((part[["x0", "x1", "x2"]] == 0).all(axis=1)).sum() == 2
+    # blocks stay together when randomised
+    shuffled = design.full_factorial(_factors(3), blocks=2, seed=4)
+    assert list(shuffled["Block"]) == sorted(shuffled["Block"])
+
+
+def test_blocks_orthogonal_to_main_effects_and_2fis():
+    actual = design.full_factorial(_factors(5), blocks=4, randomise=False, coded=True)
+    x = actual[[f"x{i}" for i in range(5)]].to_numpy()
+    blocks = pd.get_dummies(actual["Block"]).to_numpy(dtype=float)
+    blocks -= blocks.mean(axis=0)
+    cols = [x[:, i] for i in range(5)] + [
+        x[:, i] * x[:, j] for i, j in itertools.combinations(range(5), 2)
+    ]
+    for col in cols:
+        np.testing.assert_allclose(blocks.T @ col, 0, atol=1e-9)
+
+
+def test_fractional_blocks_and_chosen_words():
+    actual = design.fractional_factorial(
+        _factors(6), resolution=4, blocks=2, randomise=False, coded=True
+    )
+    assert set(actual["Block"]) == {1, 2}
+    chosen = design.full_factorial(
+        _factors(3), block_words=["AB"], randomise=False, coded=True
+    )
+    signs = chosen["x0"] * chosen["x1"]
+    assert (chosen.loc[signs > 0, "Block"] == 2).all()
+    with pytest.raises(ValueError):
+        design.full_factorial(_factors(3), blocks=4, block_words=["AB"])
+    with pytest.raises(ValueError):
+        design.full_factorial(_factors(3), block_words=["AD"])
+
+
+def test_blocks_with_replicates():
+    actual = design.full_factorial(
+        _factors(3), blocks=2, replicates=2, centre_points=1, randomise=False
+    )
+    assert sorted(set(actual["Block"])) == [1, 2, 3, 4]
+    assert (actual.groupby("Block").size() == 5).all()
