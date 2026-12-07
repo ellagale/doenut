@@ -47,6 +47,7 @@ from .doenut import (
     map_chemical_space,
     orthogonal_scaling,
     predict_from_model,
+    scheffe_terms,
     scale_1D_data,
     scale_by,
     set_log_level,

@@ -879,3 +879,66 @@ def encode_categoricals(
             names.append(name)
         groups[column] = names
     return result, groups
+
+
+def scheffe_terms(
+    inputs: pd.DataFrame,
+    components: "list|None" = None,
+    order: str = "quadratic",
+) -> pd.DataFrame:
+    """Build the terms of a Scheffé mixture model.
+
+    In a mixture the components add up to a fixed total, so the usual
+    polynomial has too many terms: an intercept and every square can be
+    written in terms of the others. Scheffé's models drop them. Fit them
+    with ``fit_intercept=False``.
+
+    * ``"linear"``: one term per component, ``A``, ``B``, ...
+      Its coefficients are the predicted responses of the pure components.
+    * ``"quadratic"``: adds every blend term ``A*B``. A positive
+      coefficient means that blend does better than the straight line
+      between its pure components (synergy); a negative one, worse.
+    * ``"special_cubic"``: adds every three-way blend term ``A*B*C``.
+    * ``"cubic"``: the special cubic plus ``A*B*(A-B)`` for every pair.
+
+    Parameters
+    ----------
+    inputs : pd.DataFrame
+        The runs.
+    components : list, optional
+        The mixture columns, by default all of them. Any other columns
+        are left out of the result.
+    order : str, optional
+        ``"linear"``, ``"quadratic"`` (the default), ``"special_cubic"``
+        or ``"cubic"``.
+
+    Returns
+    -------
+    pd.DataFrame
+        One column per model term.
+    """
+    import itertools
+
+    orders = ("linear", "quadratic", "special_cubic", "cubic")
+    order = order.replace(" ", "_")
+    if order not in orders:
+        raise ValueError(f"order must be one of {orders}")
+    if components is None:
+        components = list(inputs.columns)
+    missing = [c for c in components if c not in inputs.columns]
+    if missing:
+        raise ValueError(f"No columns called {missing}")
+    if len(components) < 2:
+        raise ValueError("A mixture needs at least two components")
+    x = {c: inputs[c].astype(float) for c in components}
+    terms = pd.DataFrame({str(c): x[c] for c in components}, index=inputs.index)
+    if order != "linear":
+        for a, b in itertools.combinations(components, 2):
+            terms[f"{a}*{b}"] = x[a] * x[b]
+    if order == "cubic":
+        for a, b in itertools.combinations(components, 2):
+            terms[f"{a}*{b}*({a}-{b})"] = x[a] * x[b] * (x[a] - x[b])
+    if order in ("special_cubic", "cubic"):
+        for a, b, c in itertools.combinations(components, 3):
+            terms[f"{a}*{b}*{c}"] = x[a] * x[b] * x[c]
+    return terms
