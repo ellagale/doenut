@@ -43,7 +43,7 @@ def two_solvent_design():
     return runs
 
 
-def simulated_yield(runs, seed=1):
+def simulated_yield(runs, seed=10):
     """Yield that rises with temperature, faster in water."""
     rng = np.random.default_rng(seed)
     coded = design.real_to_coded(runs[list(NUMERIC)], NUMERIC)
