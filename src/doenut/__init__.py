@@ -42,6 +42,7 @@ from .doenut import (
     Calculate_Q2,
     Calculate_R2,
     dunk,
+    encode_categoricals,
     find_replicates,
     map_chemical_space,
     orthogonal_scaling,

@@ -694,6 +694,7 @@ def add_higher_order_terms(
     add_squares: bool = True,
     add_interactions: bool = True,
     column_list: list = [],
+    categorical_groups: "dict|list|None" = None,
 ) -> Tuple[pd.DataFrame, List]:
     """Generate a saturated set of inputs by adding the power and interaction terms
     Currently does not go above power of 2
@@ -716,6 +717,14 @@ def add_higher_order_terms(
          (Default value = True)
     column_list: list :
          (Default value = [])
+    categorical_groups :
+        Optional) The coded columns of each categorical factor, as returned
+        by ``encode_categoricals`` (a dict of factor name to column names,
+        or a list of lists). These columns get no square terms, which
+        would be constant, and are not multiplied with the other columns
+        of the same factor. They are still multiplied with every other
+        column, giving the factor-by-factor interactions such as
+        Solvent x Temperature.
 
     Returns
     -------
@@ -729,6 +738,12 @@ def add_higher_order_terms(
     if not column_list:
         # do all columns
         column_list = [x for x in inputs.columns]
+    if isinstance(categorical_groups, dict):
+        categorical_groups = list(categorical_groups.values())
+    group_of = {}
+    for g, group in enumerate(categorical_groups or []):
+        for column in group:
+            group_of[column] = g
     logger.debug(f"Input array has columns {column_list}")
 
     source_list = [x for x in column_list]
@@ -736,8 +751,10 @@ def add_higher_order_terms(
     if add_squares:
         logger.debug("Adding square terms:")
         for i in range(len(column_list)):
-            source_list.append(i)
             input_name = column_list[i]
+            if input_name in group_of:
+                continue
+            source_list.append(i)
             new_name = input_name + "**2"
             logger.debug(new_name)
             sat_inputs[new_name] = inputs[input_name] * inputs[input_name]
@@ -746,9 +763,14 @@ def add_higher_order_terms(
         logger.debug("Adding interaction terms:")
         for i in range(len(column_list)):
             for j in range(i + 1, len(column_list)):
-                source_list.append([i, j])
                 input_name_1 = column_list[i]
                 input_name_2 = column_list[j]
+                if (
+                    input_name_1 in group_of
+                    and group_of[input_name_1] == group_of.get(input_name_2)
+                ):
+                    continue
+                source_list.append([i, j])
                 new_name = input_name_1 + "*" + input_name_2
                 logger.debug(new_name)
                 sat_inputs[new_name] = (
@@ -780,3 +802,80 @@ def predict_from_model(model, inputs, input_selector):
     model_inputs = inputs[list_of_terms]
     predictions = model.predict(model_inputs)
     return predictions, list_of_terms
+
+
+def encode_categoricals(
+    inputs: pd.DataFrame,
+    columns: "list|None" = None,
+    coding: str = "effects",
+    reference: "dict|None" = None,
+) -> Tuple[pd.DataFrame, dict]:
+    """Turn categorical (text) columns into numeric columns for a model.
+
+    A categorical factor with k levels becomes k - 1 numeric columns, so
+    one model can be fitted across all the levels: the solvent's effect is
+    a coefficient like any other, and its interactions with the other
+    factors (from ``add_higher_order_terms`` with ``categorical_groups``)
+    say how each factor's effect changes between solvents.
+
+    Parameters
+    ----------
+    inputs : pd.DataFrame
+        The inputs, with categorical factors as columns of level names.
+    columns : list, optional
+        Which columns to encode. By default every column that is not
+        numeric.
+    coding : str, optional
+        ``"effects"`` (the default): each new column is +1 for its level,
+        -1 for the reference level and 0 otherwise. Coefficients are then
+        differences from the average over all levels, like the coded
+        numeric factors, and a two-level factor becomes a single -1/+1
+        column. ``"dummy"``: each column is 1 for its level and 0
+        otherwise, so coefficients are differences from the reference
+        level.
+    reference : dict, optional
+        The reference level of each factor, by default the last level for
+        effects coding and the first for dummy coding.
+
+    Returns
+    -------
+    Tuple[pd.DataFrame, dict]
+        The inputs with each categorical column replaced by its coded
+        columns, named ``factor[level]``, and a dict of each factor name to
+        its new column names (pass it to ``add_higher_order_terms`` as
+        ``categorical_groups``).
+    """
+    if coding not in ("effects", "dummy"):
+        raise ValueError('coding must be "effects" or "dummy"')
+    if columns is None:
+        columns = [
+            c for c in inputs.columns
+            if not pd.api.types.is_numeric_dtype(inputs[c])
+        ]
+    reference = reference or {}
+    result = inputs.copy()
+    groups = {}
+    for column in columns:
+        values = inputs[column]
+        levels = list(dict.fromkeys(values))
+        if len(levels) < 2:
+            raise ValueError(f"Column {column!r} has only one level")
+        if column in reference:
+            ref = reference[column]
+            if ref not in levels:
+                raise ValueError(f"{ref!r} is not a level of {column!r}")
+        else:
+            ref = levels[-1] if coding == "effects" else levels[0]
+        position = list(result.columns).index(column)
+        result = result.drop(columns=column)
+        names = []
+        for level in [lv for lv in levels if lv != ref]:
+            name = f"{column}[{level}]"
+            if coding == "effects":
+                coded = np.where(values == level, 1.0, np.where(values == ref, -1.0, 0.0))
+            else:
+                coded = (values == level).astype(float).to_numpy()
+            result.insert(position + len(names), name, coded)
+            names.append(name)
+        groups[column] = names
+    return result, groups

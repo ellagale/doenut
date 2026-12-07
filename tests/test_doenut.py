@@ -210,3 +210,69 @@ def test_autotune():
 
     assert round(new_model.r2, 3) == 0.886
     assert round(new_model.q2, 3) == 0.486
+
+
+def test_encode_categoricals_and_combined_model():
+    import itertools
+    import numpy as np
+    import pandas as pd
+    from sklearn.linear_model import LinearRegression
+
+    rng = np.random.default_rng(0)
+    runs = doenut.design.full_factorial(
+        {"T": [-1, 1], "t": [-1, 1], "Solvent": ["water", "ethanol"]},
+        centre_points=2,
+        randomise=False,
+    )
+    y = (
+        3 + 2 * runs["T"] - runs["t"]
+        + np.where(runs["Solvent"] == "water", 1.5, -1.5) * (1 + 0.5 * runs["T"])
+        + rng.normal(0, 0.1, len(runs))
+    )
+    encoded, groups = doenut.encode_categoricals(runs.reset_index(drop=True))
+    assert groups == {"Solvent": ["Solvent[water]"]}
+    assert set(encoded["Solvent[water]"]) == {-1.0, 1.0}
+    terms, sources = doenut.add_higher_order_terms(
+        encoded, add_squares=False, categorical_groups=groups
+    )
+    assert "Solvent[water]**2" not in terms.columns
+    assert "T*Solvent[water]" in terms.columns
+    # the three-way term completes the set of solvent interactions
+    terms["T*t*Solvent[water]"] = terms["T*t"] * terms["Solvent[water]"]
+    combined = LinearRegression().fit(terms, y.to_numpy())
+    # a model with every solvent interaction is the same as separate fits
+    for solvent in ("water", "ethanol"):
+        mask = (runs["Solvent"] == solvent).to_numpy()
+        sub = runs.loc[mask, ["T", "t"]]
+        sub_terms = sub.assign(**{"T*t": sub["T"] * sub["t"]})
+        separate = LinearRegression().fit(sub_terms, y.to_numpy()[mask])
+        np.testing.assert_allclose(
+            combined.predict(terms[mask]), separate.predict(sub_terms), atol=1e-9
+        )
+    # Solvent x T interaction recovered
+    coef = dict(zip(terms.columns, combined.coef_))
+    assert abs(coef["T*Solvent[water]"] - 0.75) < 0.1
+
+
+def test_encode_categoricals_three_levels():
+    import pandas as pd
+
+    df = pd.DataFrame({"T": [1, -1, 1], "S": ["a", "b", "c"]})
+    effects, groups = doenut.encode_categoricals(df)
+    assert list(effects.columns) == ["T", "S[a]", "S[b]"]
+    assert effects.loc[2, ["S[a]", "S[b]"]].tolist() == [-1, -1]
+    dummy, _ = doenut.encode_categoricals(df, coding="dummy")
+    assert list(dummy.columns) == ["T", "S[b]", "S[c]"]
+    ref, _ = doenut.encode_categoricals(df, coding="dummy", reference={"S": "b"})
+    assert list(ref.columns) == ["T", "S[a]", "S[c]"]
+    terms, _ = doenut.add_higher_order_terms(effects, categorical_groups=groups)
+    assert "S[a]*S[b]" not in terms.columns
+    assert "T*S[a]" in terms.columns and "T**2" in terms.columns
+    import pytest
+
+    with pytest.raises(ValueError):
+        doenut.encode_categoricals(df, coding="onehot")
+    with pytest.raises(ValueError):
+        doenut.encode_categoricals(df, reference={"S": "z"})
+    with pytest.raises(ValueError):
+        doenut.encode_categoricals(df.iloc[:1])
