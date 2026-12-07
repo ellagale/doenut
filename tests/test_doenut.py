@@ -276,3 +276,27 @@ def test_encode_categoricals_three_levels():
         doenut.encode_categoricals(df, reference={"S": "z"})
     with pytest.raises(ValueError):
         doenut.encode_categoricals(df.iloc[:1])
+
+
+def test_scheffe_terms_and_fit():
+    import numpy as np
+    from sklearn.linear_model import LinearRegression
+
+    runs = doenut.design.simplex_lattice(["A", "B", "C"], 2, randomise=False)
+    terms = doenut.scheffe_terms(runs)
+    assert list(terms.columns) == ["A", "B", "C", "A*B", "A*C", "B*C"]
+    # pure blends give the linear coefficients; synergy shows in A*B
+    y = 10 * runs.A + 20 * runs.B + 30 * runs.C + 8 * runs.A * runs.B
+    model = LinearRegression(fit_intercept=False).fit(terms, y)
+    np.testing.assert_allclose(model.coef_, [10, 20, 30, 8, 0, 0], atol=1e-9)
+    cubic = doenut.scheffe_terms(runs.assign(other=1), ["A", "B", "C"], "cubic")
+    assert "other" not in cubic.columns
+    assert {"A*B*C", "A*B*(A-B)"} <= set(cubic.columns)
+    sc = doenut.scheffe_terms(runs, order="special cubic")
+    assert list(sc.columns)[-1] == "A*B*C"
+    import pytest
+
+    with pytest.raises(ValueError):
+        doenut.scheffe_terms(runs, order="quartic")
+    with pytest.raises(ValueError):
+        doenut.scheffe_terms(runs, ["A", "Z"])

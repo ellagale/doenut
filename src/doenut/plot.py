@@ -701,3 +701,115 @@ def plot_alias_matrix(alias, ax=None, title=None, annotate=None):
         ax.set_title(title)
     plt.colorbar(image, ax=ax, fraction=0.03, pad=0.02, label="Aliasing")
     return ax
+
+
+def ternary_xy(points, total=1.0):
+    """Turn three-component blends into x, y positions on a triangle.
+
+    The first component is the top corner, the second bottom left and the
+    third bottom right. ``points`` is an array (or DataFrame) with three
+    columns that add up to ``total``.
+    """
+    p = np.asarray(points, dtype=float) / total
+    x = p[:, 0] * 0.5 + p[:, 2] * 1.0
+    y = p[:, 0] * np.sqrt(3) / 2
+    return x, y
+
+
+def _draw_triangle(ax, names, gridlines=True):
+    corners = np.array([[0.5, np.sqrt(3) / 2], [0, 0], [1, 0], [0.5, np.sqrt(3) / 2]])
+    ax.plot(corners[:, 0], corners[:, 1], color="0.3", lw=1.2, zorder=1)
+    if gridlines:
+        for f in np.arange(0.2, 1.0, 0.2):
+            for k in range(3):
+                # line where component k equals f
+                a = np.zeros(3)
+                b = np.zeros(3)
+                a[k] = b[k] = f
+                a[(k + 1) % 3] = 1 - f
+                b[(k + 2) % 3] = 1 - f
+                xs, ys = ternary_xy(np.array([a, b]))
+                ax.plot(xs, ys, color="0.88", lw=0.8, zorder=0)
+    offsets = [(0, 0.04, "center", "bottom"), (-0.03, -0.03, "right", "top"),
+               (0.03, -0.03, "left", "top")]
+    for (x, y), name, (dx, dy, ha, va) in zip(corners[:3], names, offsets):
+        ax.text(x + dx, y + dy, str(name), ha=ha, va=va, fontsize=11)
+    ax.set_xlim(-0.12, 1.12)
+    ax.set_ylim(-0.1, 1.0)
+    ax.set_aspect("equal")
+    ax.axis("off")
+
+
+def plot_mixture_design(
+    design,
+    components,
+    ax=None,
+    title=None,
+    label_runs=True,
+    colour="tab:blue",
+    region=None,
+    total=1.0,
+):
+    """Draw a three-component mixture design on a triangle (ternary plot).
+
+    Each corner of the triangle is a pure component and each point inside
+    is a blend: the closer a point is to a corner, the more of that
+    component it has. Repeated blends are drawn once and labelled with all
+    their run numbers.
+
+    Parameters
+    ----------
+    design : pd.DataFrame
+        The design, e.g. from :func:`doenut.design.simplex_lattice`.
+    components : list
+        The three component columns. The first is the top corner.
+    ax : matplotlib axes, optional
+        Axes to draw on. If not given, a new figure is made.
+    title : str, optional
+        Title for the plot.
+    label_runs : bool, optional
+        Whether to label each blend with its standard order number.
+    colour : str, optional
+        Colour of the design points.
+    region : dict, optional
+        ``{name: [lower, upper]}`` bounds of a constrained mixture. The
+        allowed region is shaded.
+    total : float, optional
+        What the components add up to, by default 1.
+
+    Returns
+    -------
+    matplotlib axes
+        The axes the triangle was drawn on.
+    """
+    import doenut.design
+
+    components = list(components)
+    if len(components) != 3:
+        raise ValueError("A ternary plot needs exactly three components")
+    if ax is None:
+        _, ax = plt.subplots(figsize=(5.5, 5))
+    _draw_triangle(ax, components)
+    if region is not None:
+        corners = doenut.design.mixture_vertices(
+            {c: region[c] for c in components}, total
+        )
+        xs, ys = ternary_xy(corners[components].to_numpy(), total)
+        order = np.argsort(np.arctan2(ys - ys.mean(), xs - xs.mean()))
+        ax.fill(xs[order], ys[order], color=colour, alpha=0.12, zorder=0)
+        ax.plot(np.append(xs[order], xs[order][0]),
+                np.append(ys[order], ys[order][0]), color=colour, lw=1, alpha=0.6)
+    runs = {}
+    values = np.round(design[components].to_numpy(dtype=float), 9)
+    for idx, row in zip(design.index, values):
+        runs.setdefault(tuple(row), []).append(idx)
+    points = np.array(list(runs.keys()))
+    xs, ys = ternary_xy(points, total)
+    ax.scatter(xs, ys, s=70, color=colour, edgecolor="black", zorder=3)
+    if label_runs:
+        for x, y, idxs in zip(xs, ys, runs.values()):
+            ax.annotate(",".join(str(i) for i in sorted(idxs)), (x, y),
+                        textcoords="offset points", xytext=(6, 5), fontsize=8)
+    if title:
+        ax.set_title(title)
+    return ax

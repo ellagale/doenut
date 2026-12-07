@@ -734,3 +734,207 @@ def test_blocks_with_replicates():
     )
     assert sorted(set(actual["Block"])) == [1, 2, 3, 4]
     assert (actual.groupby("Block").size() == 5).all()
+
+
+# ---------------------------------------------------------------------------
+# Mixture designs
+# ---------------------------------------------------------------------------
+
+THREE_COMPONENTS = ["A", "B", "C"]
+
+
+@pytest.mark.parametrize("q, m, n", [(3, 2, 6), (3, 3, 10), (4, 2, 10), (4, 3, 20)])
+def test_simplex_lattice_size_and_sums(q, m, n):
+    names = [f"x{i}" for i in range(q)]
+    runs = design.simplex_lattice(names, degree=m, randomise=False)
+    assert len(runs) == n
+    np.testing.assert_allclose(runs.sum(axis=1), 1)
+    # every proportion is a multiple of 1/m
+    np.testing.assert_allclose((runs * m).round(), runs * m, atol=1e-9)
+    # pure components first
+    np.testing.assert_allclose(runs.iloc[:q].to_numpy(), np.eye(q))
+
+
+def test_simplex_centroid_and_extras():
+    runs = design.simplex_centroid(THREE_COMPONENTS, randomise=False)
+    assert len(runs) == 7
+    np.testing.assert_allclose(runs.iloc[-1], [1 / 3] * 3)
+    more = design.simplex_centroid(
+        THREE_COMPONENTS, axial=True, centre_points=2, randomise=False
+    )
+    assert len(more) == 7 + 3 + 2
+    np.testing.assert_allclose(more.iloc[7], [2 / 3, 1 / 6, 1 / 6])
+    assert len(design.simplex_centroid(["a", "b", "c", "d"], randomise=False)) == 15
+    pct = design.simplex_lattice(THREE_COMPONENTS, total=100, randomise=False)
+    np.testing.assert_allclose(pct.sum(axis=1), 100)
+    shuffled = design.simplex_lattice(THREE_COMPONENTS, seed=3, replicates=2)
+    assert len(shuffled) == 12
+    assert sorted(shuffled.index) == list(range(1, 13))
+
+
+def test_lattice_with_lower_bounds_uses_pseudo_components():
+    comps = {"A": [0.2, 1], "B": [0.1, 1], "C": [0, 1]}
+    runs = design.simplex_lattice(comps, randomise=False)
+    np.testing.assert_allclose(runs.iloc[0], [0.9, 0.1, 0.0])
+    np.testing.assert_allclose(runs.sum(axis=1), 1)
+    pseudo = design.to_pseudo_components(runs, comps)
+    np.testing.assert_allclose(pseudo.iloc[:3].to_numpy(), np.eye(3))
+    with pytest.raises(ValueError, match="extreme_vertices"):
+        design.simplex_lattice({"A": [0, 0.5], "B": [0, 1], "C": [0, 1]})
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        ["A"],
+        ["A", "A"],
+        {"A": [0.6, 1], "B": [0.6, 1]},
+        {"A": [0, 0.3], "B": [0, 0.3]},
+        {"A": [0.5, 0.2], "B": [0, 1]},
+    ],
+)
+def test_mixture_bad_components(bad):
+    with pytest.raises(ValueError):
+        design.simplex_lattice(bad)
+
+
+def test_extreme_vertices():
+    comps = {"Water": [0.1, 0.6], "Ethanol": [0.1, 0.5], "Acetone": [0.2, 0.7]}
+    corners = design.mixture_vertices(comps)
+    assert len(corners) == 6
+    for name, (lo, hi) in comps.items():
+        assert corners[name].between(lo - 1e-9, hi + 1e-9).all()
+    np.testing.assert_allclose(corners.sum(axis=1), 1)
+    runs = design.extreme_vertices(comps, randomise=False)
+    # 6 corners, 6 edge midpoints (a hexagon) and the centroid
+    assert len(runs) == 13
+    np.testing.assert_allclose(runs.iloc[-1], corners.mean())
+    np.testing.assert_allclose(runs.sum(axis=1), 1)
+    bare = design.extreme_vertices(
+        comps, edge_centroids=False, centroid=False, randomise=False
+    )
+    assert len(bare) == 6
+    with pytest.raises(ValueError):
+        design.extreme_vertices(comps, centroid=False, centre_points=1)
+
+
+def test_extreme_vertices_unconstrained_is_simplex_centroid_part():
+    comps = {c: [0, 1] for c in THREE_COMPONENTS}
+    runs = design.extreme_vertices(comps, randomise=False)
+    lattice = design.simplex_centroid(THREE_COMPONENTS, randomise=False)
+    assert sorted(map(tuple, runs.round(6).to_numpy())) == sorted(
+        map(tuple, lattice.round(6).to_numpy())
+    )
+
+
+def test_extreme_vertices_four_components():
+    comps = {"A": [0.1, 0.5], "B": [0.1, 0.5], "C": [0.1, 0.5], "D": [0.1, 0.5]}
+    corners = design.mixture_vertices(comps)
+    np.testing.assert_allclose(corners.sum(axis=1), 1)
+    runs = design.extreme_vertices(comps, randomise=False)
+    np.testing.assert_allclose(runs.sum(axis=1), 1)
+    assert len(runs) > len(corners)
+
+
+# ---------------------------------------------------------------------------
+# D-optimal designs
+# ---------------------------------------------------------------------------
+
+
+def test_model_matrix_terms():
+    pts = pd.DataFrame({"x": [0, 5, 10], "S": ["a", "b", "a"]})
+    X = design.model_matrix(pts, "quadratic")
+    assert list(X.columns) == ["1", "x", "S[a]", "x*S[a]", "x**2"]
+    np.testing.assert_allclose(X["x"], [-1, 0, 1])
+    X = design.model_matrix(pts, "linear", ranges={"x": (0, 20)})
+    np.testing.assert_allclose(X["x"], [-1, -0.5, 0])
+    with pytest.raises(ValueError):
+        design.model_matrix(pts, "cubic")
+    with pytest.raises(ValueError):
+        design.model_matrix(pd.DataFrame({"x": [1, 1]}))
+
+
+def test_d_efficiency_of_factorials():
+    ff = design.full_factorial(
+        {"a": [-1, 1], "b": [-1, 1], "c": [-1, 1]}, randomise=False
+    )
+    assert design.d_efficiency(ff, "linear") == pytest.approx(100)
+    assert design.d_efficiency(ff, "interaction") == pytest.approx(100)
+    half = design.fractional_factorial(
+        {"a": [-1, 1], "b": [-1, 1], "c": [-1, 1]}, resolution=3, randomise=False
+    )
+    assert design.d_efficiency(half, "linear") == pytest.approx(100)
+    assert design.d_efficiency(half, "interaction") == 0
+
+
+def test_d_optimal_finds_the_factorial():
+    grid = design.general_full_factorial({k: [-1, 0, 1] for k in "abc"})
+    runs = design.d_optimal(grid, 8, "linear", seed=0)
+    assert runs.attrs["d_efficiency"] == pytest.approx(100)
+    assert set(runs[["a", "b", "c"]].abs().to_numpy().ravel()) == {1}
+    assert sorted(runs.index) == list(range(1, 9))
+    assert runs["candidate"].is_unique
+
+
+def test_d_optimal_quadratic_on_constrained_region():
+    grid = design.general_full_factorial(
+        {"x1": np.linspace(-1, 1, 5), "x2": np.linspace(-1, 1, 5)}
+    )
+    grid = grid[grid.x1 + grid.x2 <= 1]
+    runs = design.d_optimal(grid, 9, "quadratic", seed=1, randomise=False)
+    assert (runs.x1 + runs.x2 <= 1).all()
+    # better than a random choice of the same size
+    rng = np.random.default_rng(0)
+    random_runs = grid.iloc[rng.choice(len(grid), 9, replace=False)]
+    assert design.d_efficiency(runs, "quadratic", ranges={"x1": (-1, 1), "x2": (-1, 1)}) > (
+        design.d_efficiency(random_runs, "quadratic", ranges={"x1": (-1, 1), "x2": (-1, 1)})
+    )
+
+
+def test_d_optimal_include_repeats_and_labels():
+    solvents = pd.DataFrame(
+        {"t1": [-2.8, -2.1, -1.2, -0.5, 0.0, 0.6, 1.3, 1.3, 3.2],
+         "t2": [0.6, 0.5, -0.3, 0.1, -0.8, 0.6, 0.8, -1.2, 1.3]},
+        index=["hexane", "toluene", "EtOAc", "DCM", "acetone", "EtOH", "MeOH",
+               "MeCN", "water"],
+    )
+    runs = design.d_optimal(solvents, 4, "linear", include=["acetone"], seed=2,
+                            randomise=False)
+    assert runs["candidate"].iloc[0] == "acetone"
+    assert set(runs["candidate"]) <= set(solvents.index)
+    rep = design.d_optimal(solvents.iloc[:4], 6, "linear", allow_repeats=True, seed=0)
+    assert len(rep) == 6
+    with pytest.raises(ValueError):
+        design.d_optimal(solvents, 2, "linear")  # fewer runs than terms
+    with pytest.raises(ValueError):
+        design.d_optimal(solvents.iloc[:3], 4, "linear")  # no repeats allowed
+    with pytest.raises(ValueError):
+        design.d_optimal(solvents, 4, include=["benzene"])
+    with pytest.raises(ValueError):
+        design.d_optimal(solvents.iloc[:3], 3, "quadratic")  # cannot support
+
+
+def test_d_optimal_with_categorical_and_mixture():
+    cands = design.general_full_factorial({"T": [20, 50, 80], "S": ["w", "e", "m"]})
+    runs = design.d_optimal(cands, 6, "linear", seed=0, randomise=False)
+    assert set(runs["S"]) == {"w", "e", "m"}
+    assert set(runs["T"]) == {20, 80}
+    comps = {"Water": [0.1, 0.6], "Ethanol": [0.1, 0.5], "Acetone": [0.2, 0.7]}
+    ev = design.extreme_vertices(comps, randomise=False)
+    mix = design.d_optimal(ev, 7, "scheffe_quadratic", seed=0)
+    np.testing.assert_allclose(mix[list(comps)].sum(axis=1), 1)
+    assert mix.attrs["d_efficiency"] > 0
+
+
+def test_d_optimal_matches_brute_force():
+    comps = {"Water": [0.1, 0.6], "Ethanol": [0.1, 0.5], "Acetone": [0.2, 0.7]}
+    ev = design.extreme_vertices(comps, randomise=False)
+    F = design.model_matrix(ev, "scheffe_quadratic").to_numpy()
+
+    def logdet(rows):
+        return np.linalg.slogdet(F[list(rows)].T @ F[list(rows)])[1]
+
+    best = max(itertools.combinations(range(len(ev)), 7), key=logdet)
+    runs = design.d_optimal(ev, 7, "scheffe_quadratic", seed=0)
+    chosen = [ev.index.get_loc(c) for c in runs["candidate"]]
+    assert logdet(chosen) == pytest.approx(logdet(best))

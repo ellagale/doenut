@@ -1622,3 +1622,613 @@ def cross(
         rng = np.random.default_rng(seed)
         result = result.iloc[rng.permutation(len(result))]
     return result
+
+
+# ---------------------------------------------------------------------------
+# Mixture designs
+# ---------------------------------------------------------------------------
+
+Components = Union[Sequence[Any], Mapping[Any, Sequence[float]]]
+
+
+def _mixture_bounds(
+    components: Components, total: float
+) -> Tuple[List[Any], np.ndarray, np.ndarray]:
+    """Names, lower and upper bounds (as proportions of ``total``)."""
+    if isinstance(components, Mapping):
+        names = list(components.keys())
+        lower, upper = [], []
+        for name, bounds in components.items():
+            bounds = list(bounds)
+            if len(bounds) != 2:
+                raise ValueError(f"Give {name!r} as [lower, upper]")
+            lower.append(float(bounds[0]))
+            upper.append(float(bounds[1]))
+        lower, upper = np.array(lower), np.array(upper)
+    else:
+        names = list(components)
+        lower = np.zeros(len(names))
+        upper = np.full(len(names), float(total))
+    if len(names) < 2:
+        raise ValueError("A mixture needs at least two components")
+    if len(set(names)) != len(names):
+        raise ValueError("Component names must be different")
+    if total <= 0:
+        raise ValueError("total must be positive")
+    if np.any(lower < 0) or np.any(upper < lower):
+        raise ValueError("Each component needs 0 <= lower <= upper")
+    if lower.sum() > total + 1e-9 or upper.sum() < total - 1e-9:
+        raise ValueError(
+            "No mixture fits these bounds: the lower bounds add up to more "
+            "than the total, or the upper bounds to less"
+        )
+    return names, lower, upper
+
+
+def _mixture_frame(
+    points: np.ndarray,
+    names: List[Any],
+    replicates: int,
+    randomise: bool,
+    seed: Optional[int],
+    decimals: int = 10,
+) -> pd.DataFrame:
+    if replicates < 1:
+        raise ValueError("replicates must be at least 1")
+    points = np.round(np.tile(points, (replicates, 1)), decimals) + 0.0
+    design = pd.DataFrame(points, columns=names)
+    design.index = pd.RangeIndex(1, len(design) + 1, name="std_order")
+    if randomise:
+        rng = np.random.default_rng(seed)
+        design = design.iloc[rng.permutation(len(design))]
+    return design
+
+
+def _axial_blends(q: int) -> np.ndarray:
+    """Points halfway between the centroid and each vertex of the simplex."""
+    points = np.full((q, q), 1 / (2 * q))
+    np.fill_diagonal(points, (q + 1) / (2 * q))
+    return points
+
+
+def _from_pseudo(
+    pseudo: np.ndarray, lower: np.ndarray, upper: np.ndarray, total: float
+) -> np.ndarray:
+    """Turn L-pseudo-component points (summing to 1) into real amounts."""
+    real = lower + pseudo * (total - lower.sum())
+    if np.any(real > upper + 1e-9):
+        raise ValueError(
+            "The upper bounds cut off part of the simplex, so this design "
+            "does not fit. Use extreme_vertices() for designs with upper "
+            "bounds."
+        )
+    return real
+
+
+def _with_centroid(points: np.ndarray, q: int, centre_points: int) -> np.ndarray:
+    if centre_points < 0:
+        raise ValueError("centre_points cannot be negative")
+    if centre_points:
+        points = np.vstack([points, np.full((centre_points, q), 1 / q)])
+    return points
+
+
+def simplex_lattice(
+    components: Components,
+    degree: int = 2,
+    centre_points: int = 0,
+    axial: bool = False,
+    total: float = 1.0,
+    replicates: int = 1,
+    randomise: bool = True,
+    seed: Optional[int] = None,
+) -> pd.DataFrame:
+    """Build a {q, m} simplex lattice mixture design.
+
+    Every blend whose proportions are multiples of ``1/degree`` and add up
+    to one. For three components and ``degree=2`` that is the three pure
+    components and the three 50:50 blends. A degree-m lattice supports a
+    Scheffé polynomial of order m.
+
+    Parameters
+    ----------
+    components : list or dict
+        The component names, e.g. ``["Water", "Ethanol", "Acetone"]``. Give
+        a dict of ``{name: [lower, upper]}`` to set lower bounds: the
+        lattice is then built in L-pseudo-components (the smaller simplex
+        left over once every lower bound is met).
+    degree : int, optional
+        The lattice degree m, by default 2.
+    centre_points : int, optional
+        How many runs of the overall centroid (equal parts of every
+        component) to add, by default 0. They are useful as replicates
+        and as a check of the model.
+    axial : bool, optional
+        Whether to add the axial check blends, halfway between the
+        centroid and each pure component, by default False.
+    total : float, optional
+        What the components add up to, by default 1 (proportions). Use,
+        for example, 100 for percentages or 10 for millilitres.
+    replicates, randomise, seed :
+        As for the other designs.
+
+    Returns
+    -------
+    pd.DataFrame
+        One column per component, each row adding up to ``total``.
+    """
+    names, lower, upper = _mixture_bounds(components, total)
+    if degree < 1:
+        raise ValueError("degree must be at least 1")
+    q = len(names)
+    points = [
+        np.array(c) / degree
+        for c in itertools.product(range(degree + 1), repeat=q)
+        if sum(c) == degree
+    ]
+    # pure components first, then by how many components are present
+    points.sort(key=lambda p: (np.count_nonzero(p), tuple(-p)))
+    pseudo = np.array(points)
+    if axial:
+        pseudo = np.vstack([pseudo, _axial_blends(q)])
+    pseudo = _with_centroid(pseudo, q, centre_points)
+    real = _from_pseudo(pseudo, lower, upper, total)
+    return _mixture_frame(real, names, replicates, randomise, seed)
+
+
+def simplex_centroid(
+    components: Components,
+    centre_points: int = 0,
+    axial: bool = False,
+    total: float = 1.0,
+    replicates: int = 1,
+    randomise: bool = True,
+    seed: Optional[int] = None,
+) -> pd.DataFrame:
+    """Build a simplex centroid mixture design.
+
+    The pure components, every 50:50 binary blend, every equal three-part
+    blend, and so on up to the overall centroid: 2^q - 1 runs for q
+    components. It supports the Scheffé special cubic model (and its
+    higher-order analogues).
+
+    Parameters
+    ----------
+    components : list or dict
+        The component names, or ``{name: [lower, upper]}`` to build the
+        design in L-pseudo-components (see :func:`simplex_lattice`).
+    centre_points : int, optional
+        Extra runs of the overall centroid, on top of the one the design
+        already has, by default 0.
+    axial : bool, optional
+        Whether to add the axial check blends, by default False.
+    total, replicates, randomise, seed :
+        As for :func:`simplex_lattice`.
+
+    Returns
+    -------
+    pd.DataFrame
+        One column per component, each row adding up to ``total``.
+    """
+    names, lower, upper = _mixture_bounds(components, total)
+    q = len(names)
+    points = []
+    for size in range(1, q + 1):
+        for subset in itertools.combinations(range(q), size):
+            p = np.zeros(q)
+            p[list(subset)] = 1 / size
+            points.append(p)
+    pseudo = np.array(points)
+    if axial:
+        pseudo = np.vstack([pseudo, _axial_blends(q)])
+    pseudo = _with_centroid(pseudo, q, centre_points)
+    real = _from_pseudo(pseudo, lower, upper, total)
+    return _mixture_frame(real, names, replicates, randomise, seed)
+
+
+def mixture_vertices(
+    components: Mapping[Any, Sequence[float]], total: float = 1.0
+) -> pd.DataFrame:
+    """Find the corners of a mixture region with lower and upper bounds.
+
+    The region is every blend with each component between its bounds and
+    all of them adding up to ``total``. Its corners are found by the
+    McLean and Anderson method: set all but one component to a bound and
+    let the last one make up the total.
+
+    Parameters
+    ----------
+    components : dict
+        ``{name: [lower, upper]}`` for every component.
+    total : float, optional
+        What the components add up to, by default 1.
+
+    Returns
+    -------
+    pd.DataFrame
+        One row per corner.
+    """
+    names, lower, upper = _mixture_bounds(components, total)
+    q = len(names)
+    found = []
+    tol = 1e-9 * max(1.0, total)
+    for free in range(q):
+        others = [i for i in range(q) if i != free]
+        for choice in itertools.product((0, 1), repeat=q - 1):
+            p = np.empty(q)
+            for i, c in zip(others, choice):
+                p[i] = upper[i] if c else lower[i]
+            p[free] = total - p[others].sum()
+            if lower[free] - tol <= p[free] <= upper[free] + tol:
+                p[free] = min(max(p[free], lower[free]), upper[free])
+                if not any(np.allclose(p, f, atol=tol * 10) for f in found):
+                    found.append(p)
+    vertices = np.array(found)
+    vertices = vertices[np.lexsort(vertices.T[::-1])[::-1]]
+    result = pd.DataFrame(np.round(vertices, 10) + 0.0, columns=names)
+    result.index = pd.RangeIndex(1, len(result) + 1, name="vertex")
+    return result
+
+
+def _active_bounds(p: np.ndarray, lower: np.ndarray, upper: np.ndarray, tol: float):
+    """Set of (component, side) bounds that point ``p`` sits on."""
+    return {(i, 0) for i in np.flatnonzero(np.abs(p - lower) <= tol)} | {
+        (i, 1) for i in np.flatnonzero(np.abs(p - upper) <= tol)
+    }
+
+
+def extreme_vertices(
+    components: Mapping[Any, Sequence[float]],
+    edge_centroids: bool = True,
+    centroid: bool = True,
+    centre_points: int = 0,
+    total: float = 1.0,
+    replicates: int = 1,
+    randomise: bool = True,
+    seed: Optional[int] = None,
+) -> pd.DataFrame:
+    """Build an extreme vertices design for a constrained mixture.
+
+    Use this when the components have upper bounds as well as lower
+    bounds, so the region of allowed blends is no longer a simplex. The
+    design is the region's corners, optionally the midpoints of its edges,
+    and its overall centroid.
+
+    Parameters
+    ----------
+    components : dict
+        ``{name: [lower, upper]}`` for every component, in the same units
+        as ``total``.
+    edge_centroids : bool, optional
+        Whether to add the midpoint of each edge of the region, by default
+        True. These help to fit a quadratic Scheffé model.
+    centroid : bool, optional
+        Whether to add the overall centroid (the average of the corners),
+        by default True.
+    centre_points : int, optional
+        Extra runs of the overall centroid, by default 0.
+    total, replicates, randomise, seed :
+        As for :func:`simplex_lattice`.
+
+    Returns
+    -------
+    pd.DataFrame
+        One column per component, each row adding up to ``total``.
+
+    Notes
+    -----
+    Extreme vertices designs grow quickly with more components. To pick a
+    smaller set of runs for a particular model, pass this design to
+    :func:`d_optimal` as the candidate list.
+    """
+    names, lower, upper = _mixture_bounds(components, total)
+    q = len(names)
+    tol = 1e-7 * max(1.0, total)
+    vertices = mixture_vertices(components, total).to_numpy()
+    points = [v for v in vertices]
+    if edge_centroids and q > 2:
+        active = [_active_bounds(v, lower, upper, tol) for v in vertices]
+        for i, j in itertools.combinations(range(len(vertices)), 2):
+            shared = active[i] & active[j]
+            if len({c for c, _ in shared}) >= q - 2:
+                points.append((vertices[i] + vertices[j]) / 2)
+    if centroid:
+        centre = vertices.mean(axis=0)
+        points.append(centre)
+        if centre_points < 0:
+            raise ValueError("centre_points cannot be negative")
+        points.extend([centre] * centre_points)
+    elif centre_points:
+        raise ValueError("centre_points needs centroid=True")
+    return _mixture_frame(np.array(points), names, replicates, randomise, seed)
+
+
+def to_pseudo_components(
+    design: pd.DataFrame,
+    components: Mapping[Any, Sequence[float]],
+    total: float = 1.0,
+) -> pd.DataFrame:
+    """Rescale a constrained mixture into L-pseudo-components.
+
+    ``z_i = (x_i - L_i) / (total - sum(L))``, so the smaller simplex left
+    once every lower bound is met is stretched back to a full simplex with
+    proportions from 0 to 1. Fitting the Scheffé model in pseudo-components
+    gives better conditioned, easier to read coefficients when the lower
+    bounds are large.
+    """
+    names, lower, _ = _mixture_bounds(components, total)
+    span = total - lower.sum()
+    if span <= 0:
+        raise ValueError("The lower bounds leave no room to vary the mixture")
+    result = design.copy()
+    result[names] = (design[names].to_numpy(dtype=float) - lower) / span
+    return result
+
+
+# ---------------------------------------------------------------------------
+# D-optimal designs
+# ---------------------------------------------------------------------------
+
+#: Model names understood by :func:`d_optimal` and :func:`model_matrix`.
+MODELS = (
+    "linear",
+    "interaction",
+    "quadratic",
+    "scheffe_linear",
+    "scheffe_quadratic",
+    "scheffe_special_cubic",
+)
+
+
+def model_matrix(
+    points: pd.DataFrame,
+    model: Union[str, Any] = "linear",
+    ranges: Optional[Mapping[Any, Tuple[float, float]]] = None,
+) -> pd.DataFrame:
+    """Build the model matrix X used to judge a design.
+
+    Numeric columns are scaled to -1..+1 (using ``ranges``, or the
+    columns' own minimum and maximum). Text columns are categorical
+    factors, coded with ``encode_categoricals`` (effects coding).
+
+    Parameters
+    ----------
+    points : pd.DataFrame
+        The runs (or candidate runs).
+    model : str or callable, optional
+        ``"linear"`` (intercept and main effects, the default),
+        ``"interaction"`` (adds two-factor interactions), ``"quadratic"``
+        (adds squares of the numeric factors too), or one of
+        ``"scheffe_linear"``, ``"scheffe_quadratic"`` and
+        ``"scheffe_special_cubic"`` for mixtures (all columns are
+        components, used unscaled, with no intercept). A callable is given
+        the DataFrame and must return the model matrix itself.
+    ranges : dict, optional
+        ``{column: (min, max)}`` used to scale the numeric columns.
+
+    Returns
+    -------
+    pd.DataFrame
+        One column per model term.
+    """
+    if callable(model):
+        return pd.DataFrame(model(points)).astype(float)
+    if model not in MODELS:
+        raise ValueError(f"model must be one of {MODELS} or a function")
+    if model.startswith("scheffe_"):
+        from doenut.doenut import scheffe_terms
+
+        return scheffe_terms(points, list(points.columns), model[len("scheffe_"):])
+    from doenut.doenut import encode_categoricals
+
+    numeric = [c for c in points.columns if pd.api.types.is_numeric_dtype(points[c])]
+    scaled = points.copy()
+    for c in numeric:
+        lo, hi = ranges[c] if ranges and c in ranges else (points[c].min(), points[c].max())
+        if hi == lo:
+            raise ValueError(f"Column {c!r} does not vary")
+        scaled[c] = (points[c].astype(float) - (lo + hi) / 2) / ((hi - lo) / 2)
+    groups: Dict[Any, List[Any]] = {}
+    if len(numeric) < len(points.columns):
+        scaled, groups = encode_categoricals(scaled)
+    group_of = {col: g for g, cols in groups.items() for col in cols}
+    columns = list(scaled.columns)
+    X = pd.DataFrame({"1": np.ones(len(scaled))}, index=scaled.index)
+    for c in columns:
+        X[str(c)] = scaled[c].to_numpy(dtype=float)
+    if model in ("interaction", "quadratic"):
+        for a, b in itertools.combinations(columns, 2):
+            if a in group_of and group_of.get(a) == group_of.get(b):
+                continue
+            X[f"{a}*{b}"] = scaled[a].to_numpy(dtype=float) * scaled[b].to_numpy(dtype=float)
+    if model == "quadratic":
+        for c in columns:
+            if c not in group_of:
+                X[f"{c}**2"] = scaled[c].to_numpy(dtype=float) ** 2
+    return X
+
+
+def _logdet(X: np.ndarray) -> float:
+    sign, value = np.linalg.slogdet(X.T @ X)
+    return value if sign > 0 else -np.inf
+
+
+def _fedorov(
+    F: np.ndarray,
+    n_runs: int,
+    fixed: List[int],
+    allow_repeats: bool,
+    rng: np.random.Generator,
+    max_iter: int = 1000,
+) -> Tuple[List[int], float]:
+    """One Fedorov exchange run from a random start. Returns rows and log det."""
+    N, p = F.shape
+    pool = [i for i in range(N) if i not in fixed]
+    n_free = n_runs - len(fixed)
+    if allow_repeats:
+        start = list(rng.choice(pool, size=n_free, replace=True))
+    else:
+        start = list(rng.choice(pool, size=n_free, replace=False))
+    chosen = fixed + start
+    ridge = 1e-8 * np.eye(p)
+    for _ in range(max_iter):
+        X = F[chosen]
+        Minv = np.linalg.inv(X.T @ X + ridge)
+        V = F @ Minv  # N x p
+        d = np.einsum("ij,ij->i", V, F)  # variance function of every candidate
+        free_pos = np.arange(len(fixed), n_runs)
+        rows = np.array(chosen)[free_pos]
+        d_i = d[rows]
+        d_ij = V[rows] @ F.T  # n_free x N
+        delta = d[None, :] - d_i[:, None] - d_i[:, None] * d[None, :] + d_ij**2
+        if not allow_repeats:
+            delta[:, chosen] = -np.inf
+        k, j = np.unravel_index(np.argmax(delta), delta.shape)
+        if delta[k, j] <= 1e-9:
+            break
+        chosen[free_pos[k]] = int(j)
+    return chosen, _logdet(F[chosen])
+
+
+def d_optimal(
+    candidates: pd.DataFrame,
+    n_runs: int,
+    model: Union[str, Any] = "linear",
+    include: Optional[Sequence[Any]] = None,
+    allow_repeats: bool = False,
+    n_starts: int = 20,
+    ranges: Optional[Mapping[Any, Tuple[float, float]]] = None,
+    randomise: bool = True,
+    seed: Optional[int] = None,
+) -> pd.DataFrame:
+    """Pick the runs from a candidate list that best support a model.
+
+    A D-optimal design maximises det(X'X), where X is the model matrix of
+    the chosen runs. That makes the model's coefficients as precise as
+    possible (their joint confidence region as small as possible) for the
+    number of runs. Use it when no standard design fits: odd run budgets,
+    awkward constraints on the factors, a constrained mixture, or picking
+    a few real solvents from a table of their properties.
+
+    The search is Fedorov's exchange algorithm: start from a random set of
+    runs, then keep swapping the run and candidate that most increase
+    det(X'X) until no swap helps. This is repeated from ``n_starts``
+    random starts and the best result is kept.
+
+    Parameters
+    ----------
+    candidates : pd.DataFrame
+        Every run you could do, one per row: for example a grid from
+        :func:`general_full_factorial` with impossible combinations
+        removed, the corners and edges from :func:`extreme_vertices`, or a
+        table of solvents and their descriptors (indexed by name). Text
+        columns are treated as categorical factors.
+    n_runs : int
+        How many runs to choose. It must be at least the number of model
+        terms.
+    model : str or callable, optional
+        The model the design must support, by default ``"linear"``. See
+        :func:`model_matrix`.
+    include : sequence, optional
+        Index labels of candidates that must be in the design, such as
+        runs already done (to augment an earlier design) or a reference
+        solvent.
+    allow_repeats : bool, optional
+        Whether the same candidate may be chosen more than once (as a
+        replicate), by default False.
+    n_starts : int, optional
+        How many random starts to try, by default 20.
+    ranges : dict, optional
+        Ranges used to scale numeric columns, see :func:`model_matrix`.
+    randomise : bool, optional
+        Whether to shuffle into a random run order, by default True.
+    seed : int, optional
+        Seed for both the search and the run order.
+
+    Returns
+    -------
+    pd.DataFrame
+        The chosen rows of ``candidates``, with a ``candidate`` column
+        holding each one's index label, indexed by standard order. The
+        design's D-efficiency is in ``result.attrs["d_efficiency"]``.
+    """
+    if len(candidates) == 0:
+        raise ValueError("There are no candidates")
+    if not candidates.index.is_unique:
+        raise ValueError("The candidates' index labels must be unique")
+    F_frame = model_matrix(candidates, model, ranges)
+    F = F_frame.to_numpy(dtype=float)
+    p = F.shape[1]
+    if np.linalg.matrix_rank(F) < p:
+        raise ValueError(
+            "The candidates cannot support this model: some of its terms "
+            "cannot be told apart with any choice of runs"
+        )
+    if n_runs < p:
+        raise ValueError(f"The model has {p} terms, so it needs at least {p} runs")
+    labels = list(candidates.index)
+    fixed = []
+    for label in include or []:
+        if label not in labels:
+            raise ValueError(f"{label!r} is not one of the candidates")
+        fixed.append(labels.index(label))
+    if len(fixed) > n_runs:
+        raise ValueError("More runs are included than n_runs allows")
+    if not allow_repeats and n_runs > len(candidates):
+        raise ValueError(
+            "There are fewer candidates than runs; use allow_repeats=True"
+        )
+    if n_starts < 1:
+        raise ValueError("n_starts must be at least 1")
+    rng = np.random.default_rng(seed)
+    best, best_value = None, -np.inf
+    for _ in range(n_starts):
+        chosen, value = _fedorov(F, n_runs, fixed, allow_repeats, rng)
+        if value > best_value + 1e-9:
+            best, best_value = chosen, value
+    if best is None or not np.isfinite(best_value):
+        raise ValueError("Could not find a design that supports the model")
+    # keep included runs first, then the rest in candidate order
+    best = best[: len(fixed)] + sorted(best[len(fixed):])
+    design = candidates.iloc[best].copy()
+    design.insert(0, "candidate", [labels[i] for i in best])
+    design.index = pd.RangeIndex(1, len(design) + 1, name="std_order")
+    design.attrs["d_efficiency"] = _d_efficiency_value(F[best])
+    logger.info(
+        f"D-optimal design: {n_runs} runs for {p} model terms, "
+        f"D-efficiency {design.attrs['d_efficiency']:.1f}%"
+    )
+    if randomise:
+        design = design.iloc[rng.permutation(len(design))]
+    return design
+
+
+def _d_efficiency_value(X: np.ndarray) -> float:
+    n, p = X.shape
+    value = _logdet(X)
+    if not np.isfinite(value):
+        return 0.0
+    return float(100 * np.exp(value / p) / n)
+
+
+def d_efficiency(
+    design: pd.DataFrame,
+    model: Union[str, Any] = "linear",
+    ranges: Optional[Mapping[Any, Tuple[float, float]]] = None,
+) -> float:
+    """D-efficiency of a design for a model, as a percentage.
+
+    ``100 * det(X'X)^(1/p) / n`` for n runs and p model terms, with numeric
+    factors scaled to -1..+1. A two-level orthogonal design (such as a full
+    factorial) scores 100% for a linear model. Use it to compare designs
+    with the same factors and model; the number has no absolute meaning
+    for quadratic or mixture models. A ``candidate`` column, as added by
+    :func:`d_optimal`, is ignored.
+
+    ``ranges`` sets the scaling of the numeric factors (by default each
+    column's own minimum and maximum): give the full factor ranges when
+    the design does not reach them.
+    """
+    points = design.drop(columns=["candidate"], errors="ignore")
+    X = model_matrix(points, model, ranges).to_numpy(dtype=float)
+    return _d_efficiency_value(X)
